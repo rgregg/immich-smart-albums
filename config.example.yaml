@@ -1,0 +1,59 @@
+# Example configuration for immich-smart-albums.
+# Copy to config.yaml and customize. NEVER put your API key in this file;
+# always pass it via the IMMICH_API_KEY environment variable.
+
+immich:
+  # Base URL of your Immich server (can be overridden by IMMICH_URL env var).
+  url: https://photos.example.com
+  # Optional HTTP request timeout in seconds (default: 30).
+  timeout: 30
+  # Optional TLS certificate verification toggle (default: true).
+  verify_ssl: true
+
+schedule:
+  # Local wall-clock time (24-hour HH:MM) for daily runs in --daemon mode.
+  # Controlled by the container's TZ environment variable (default: "03:00").
+  time: "03:00"
+  # Optional interval override instead of daily wall-clock time:
+  # interval_hours: 6
+  # interval_minutes: 360
+  # Whether --daemon runs a sync immediately upon container startup (default: false).
+  # Keep false to avoid unexpected API load on restarts; use --once for manual runs.
+  run_on_startup: false
+
+albums:
+  # Example 1: Photos containing Alice OR Bob from the last 10 years.
+  - key: family-highlights
+    name: Family Highlights
+    create_if_missing: true
+    # Case-insensitive exact names of non-hidden Immich people, or person UUIDs.
+    # Run `immich-smart-albums --list-people` to inspect exact names and UUIDs.
+    people:
+      - Alice
+      - Bob
+    # "any" (OR, default) matches photos containing at least one listed person.
+    # "all" (AND) matches only photos containing every listed person together.
+    match: any
+    # "image" (default, photos only), "video", or "all".
+    media_type: image
+    # Exclude archived photos (default: false).
+    include_archived: false
+    # Exclude hidden/locked/non-timeline assets; trashed items are always excluded (default: false).
+    include_hidden: false
+    # Rolling lookback window in years from current UTC time, or null for all time (default: 10).
+    max_age_years: 10
+
+  # Example 2: Photos containing both Alice AND Bob together, no age limit.
+  # - key: alice-and-bob-together
+  #   name: Alice & Bob
+  #   # Optional: target a specific Immich album UUID if multiple albums share a name.
+  #   # album_id: "00000000-0000-0000-0000-000000000000"
+  #   create_if_missing: true
+  #   people:
+  #     - Alice
+  #     - "11111111-2222-3333-4444-555555555555"
+  #   match: all
+  #   media_type: image
+  #   include_archived: false
+  #   include_hidden: false
+  #   max_age_years: null
