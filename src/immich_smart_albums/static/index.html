@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Immich Smart Albums</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">✦</div>
+          <div>
+            <h1>Immich Smart Albums <span id="app-version" class="version-pill"></span></h1>
+            <p class="subtitle">Maintain smart albums without re-adding removed photos</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <div id="immich-badge" class="status-badge status-loading">Checking Immich…</div>
+          <button id="btn-all-history" class="btn btn-ghost" type="button">Run History</button>
+          <button id="btn-new-album" class="btn btn-primary" type="button">+ New Smart Album</button>
+        </div>
+      </div>
+
+      <section class="schedule-bar" aria-label="Daily schedule">
+        <div class="schedule-controls">
+          <label class="toggle-inline">
+            <input type="checkbox" id="sched-enabled" />
+            <span>Daily sync enabled</span>
+          </label>
+          <label class="field-inline">
+            <span>Run daily at</span>
+            <input type="time" id="sched-time" value="03:00" />
+            <span id="sched-tz" class="muted">UTC</span>
+          </label>
+          <label class="toggle-inline">
+            <input type="checkbox" id="sched-startup" />
+            <span>Run on startup</span>
+          </label>
+          <button id="btn-save-schedule" class="btn btn-secondary btn-sm" type="button">Save Schedule</button>
+        </div>
+        <div class="schedule-meta">
+          <span id="sched-next" class="muted">Next run: —</span>
+          <button id="btn-sync-all" class="btn btn-accent btn-sm" type="button">Sync All Enabled</button>
+        </div>
+      </section>
+    </header>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <main class="main-content">
+      <div id="albums-empty" class="empty-state hidden">
+        <h2>No smart albums configured yet</h2>
+        <p>Create your first smart album to pick people from Immich, preview matching photos, and keep it synced automatically.</p>
+        <button id="btn-empty-new" class="btn btn-primary" type="button">+ Create Smart Album</button>
+      </div>
+
+      <div id="albums-grid" class="albums-grid"></div>
+    </main>
+  </div>
+
+  <!-- Create / Edit Smart Album Modal -->
+  <div id="album-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 id="modal-title">New Smart Album</h2>
+        <button class="icon-btn" type="button" data-close="album-modal" aria-label="Close">✕</button>
+      </div>
+      <form id="album-form" class="modal-body">
+        <input type="hidden" id="form-key" />
+        <input type="hidden" id="form-album-id" />
+
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="form-name">Target Immich Album Name</label>
+            <input type="text" id="form-name" required placeholder="e.g. Family Highlights" />
+            <small id="form-album-id-hint" class="hint hidden"></small>
+          </div>
+          <div class="form-group">
+            <label for="form-existing-album">Or Pick Existing Immich Album</label>
+            <select id="form-existing-album">
+              <option value="">— Create new or match by name —</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <div class="people-header">
+            <label>People <span id="selected-people-count" class="muted">(0 selected)</span></label>
+            <div class="people-tools">
+              <input type="search" id="people-search" placeholder="Filter people…" autocomplete="off" />
+              <button id="btn-refresh-people" class="btn btn-ghost btn-sm" type="button">Refresh people</button>
+            </div>
+          </div>
+
+          <div id="selected-people-chips" class="selected-chips"></div>
+          <div id="people-picker" class="people-picker">
+            <div class="picker-placeholder">Loading people from Immich…</div>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="form-group">
+            <label for="form-match">People Match Mode</label>
+            <select id="form-match">
+              <option value="any">Any selected person (OR)</option>
+              <option value="all">All selected people (AND)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="form-media">Media Type</label>
+            <select id="form-media">
+              <option value="image">Photos only</option>
+              <option value="video">Videos only</option>
+              <option value="all">Photos &amp; videos</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="form-max-age">Max Age (years)</label>
+            <input type="number" id="form-max-age" min="0.1" step="any" value="10" placeholder="Leave blank for all time" />
+          </div>
+        </div>
+
+        <div class="checkbox-grid">
+          <label class="checkbox-card">
+            <input type="checkbox" id="form-skip-archived" checked />
+            <span>Skip archived</span>
+          </label>
+          <label class="checkbox-card">
+            <input type="checkbox" id="form-skip-hidden" checked />
+            <span>Skip hidden &amp; trashed</span>
+          </label>
+          <label class="checkbox-card">
+            <input type="checkbox" id="form-create-missing" checked />
+            <span>Create album in Immich if missing</span>
+          </label>
+          <label class="checkbox-card">
+            <input type="checkbox" id="form-enabled" checked />
+            <span>Enabled for daily sync</span>
+          </label>
+        </div>
+
+        <div class="preview-section">
+          <div class="preview-actions">
+            <button id="btn-modal-preview" class="btn btn-secondary" type="button">Preview Matches (Dry Run)</button>
+            <span class="muted small">Read-only preview — does not modify Immich or save changes.</span>
+          </div>
+          <div id="modal-preview-result" class="preview-box hidden"></div>
+        </div>
+
+        <div id="form-error" class="error-banner hidden"></div>
+
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close="album-modal">Cancel</button>
+          <button id="btn-save-album" class="btn btn-primary" type="submit">Save Smart Album</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Run History & Ledger Reset Modal -->
+  <div id="history-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 id="history-title">Sync Run History</h2>
+        <button class="icon-btn" type="button" data-close="history-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="history-toolbar">
+          <label class="field-inline">
+            <span>Filter album</span>
+            <select id="history-album-filter">
+              <option value="">All albums</option>
+            </select>
+          </label>
+          <button id="btn-refresh-history" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+        </div>
+
+        <div class="table-wrap">
+          <table class="runs-table">
+            <thead>
+              <tr>
+                <th>Finished</th>
+                <th>Album</th>
+                <th>Matched</th>
+                <th>Added</th>
+                <th>Skipped (Ledger)</th>
+                <th>In Album</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="danger-zone" class="danger-zone hidden">
+          <div>
+            <h3>Reset Album Ledger</h3>
+            <p class="muted small">
+              Clears the tracked asset history for <strong id="danger-album-name"></strong>.
+              Any photos you previously removed from this album in Immich will be eligible to be re-added on the next sync.
+            </p>
+          </div>
+          <button id="btn-reset-ledger" class="btn btn-danger btn-sm" type="button">Reset Ledger…</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Smart Album Confirmation Modal -->
+  <div id="delete-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="delete-title">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="delete-title">Delete Smart Album Rule</h2>
+        <button class="icon-btn" type="button" data-close="delete-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p>Remove the smart-album rule <strong id="delete-album-name"></strong>?</p>
+        <p class="muted small">This never deletes the album or any photos in Immich.</p>
+        <label class="checkbox-card" style="margin-top: 12px;">
+          <input type="checkbox" id="delete-clear-ledger" />
+          <span>Also clear tracked ledger entries for this rule</span>
+        </label>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close="delete-modal">Cancel</button>
+          <button id="btn-confirm-delete" class="btn btn-danger" type="button">Delete Rule</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

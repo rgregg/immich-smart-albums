@@ -48,10 +48,38 @@ class AlbumSyncResult:
     status: str = "ok"
     error: str | None = None
     failed_assets: list[tuple[str, str]] = field(default_factory=list)
+    sample_new_assets: list[dict[str, str | None]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return self.status == "ok" and self.error is None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "album_key": self.album_key,
+            "album_name": self.album_name,
+            "album_id": self.album_id,
+            "album_existed": self.album_existed,
+            "would_create": self.would_create,
+            "created_album": self.created_album,
+            "dry_run": self.dry_run,
+            "matched_count": self.matched_count,
+            "seeded_existing_count": self.seeded_existing_count,
+            "already_in_album_count": self.skipped_existing_count,
+            "skipped_existing_count": self.skipped_existing_count,
+            "skipped_ledger_count": self.skipped_ledger_count,
+            "new_to_add_count": self.candidate_add_count,
+            "candidate_add_count": self.candidate_add_count,
+            "added_count": self.added_count,
+            "failed_add_count": self.failed_add_count,
+            "oldest_new_date": self.oldest_addition_at,
+            "newest_new_date": self.newest_addition_at,
+            "oldest_addition_at": self.oldest_addition_at,
+            "newest_addition_at": self.newest_addition_at,
+            "sample_new_assets": list(self.sample_new_assets),
+            "status": self.status,
+            "error": self.error,
+        }
 
 
 def subtract_years_utc(now: datetime, years: float) -> datetime:
@@ -399,6 +427,21 @@ def sync_album(
         result.oldest_addition_at, result.newest_addition_at = _date_bounds(
             ordered_new_assets
         )
+        # Keep up to 12 most recent new assets for UI dry-run visual previews.
+        sample_slice = list(reversed(ordered_new_assets[-12:]))
+        result.sample_new_assets = [
+            {
+                "id": str(asset["id"]),
+                "date": (
+                    format_immich_utc(dt)
+                    if (dt := parse_asset_datetime(asset)) is not None
+                    else None
+                ),
+                "type": str(asset.get("type") or "IMAGE"),
+                "thumbnailUrl": f"/api/immich/assets/{asset['id']}/thumbnail",
+            }
+            for asset in sample_slice
+        ]
 
         if dry_run:
             _log_dry_run_summary(result)

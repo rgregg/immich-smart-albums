@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Any, Sequence
 
 import httpx
@@ -93,6 +94,68 @@ class ImmichClient:
                 f"Immich API {method} {path} returned invalid JSON: {exc}",
                 status_code=response.status_code,
             ) from exc
+
+    def _request_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        allow_404: bool = False,
+    ) -> tuple[bytes, str] | None:
+        url = path if self._client.base_url else f"{self.base_url}{path}"
+        try:
+            response = self._client.request(
+                method,
+                url,
+                params=params,
+                headers={"Accept": "image/*,*/*;q=0.8"},
+            )
+        except httpx.HTTPError as exc:
+            raise ImmichAPIError(f"HTTP error calling {method} {path}: {exc}") from exc
+
+        if allow_404 and response.status_code == 404:
+            return None
+
+        if response.status_code >= 400:
+            raise ImmichAPIError(
+                f"Immich API {method} {path} returned HTTP {response.status_code}",
+                status_code=response.status_code,
+            )
+
+        content_type = response.headers.get("content-type", "application/octet-stream")
+        return response.content, content_type
+
+    @staticmethod
+    def _validate_uuid(value: str, label: str) -> str:
+        try:
+            parsed = uuid.UUID(value)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {label} UUID: {value!r}") from exc
+        if str(parsed) != value.lower():
+            raise ValueError(f"Invalid {label} UUID format: {value!r}")
+        return str(parsed)
+
+    def get_person_thumbnail(self, person_id: str) -> tuple[bytes, str] | None:
+        """Fetch raw thumbnail bytes and content-type for a person UUID."""
+        clean_id = self._validate_uuid(person_id, "person_id")
+        return self._request_bytes(
+            "GET", f"/api/people/{clean_id}/thumbnail", allow_404=True
+        )
+
+    def get_asset_thumbnail(
+        self, asset_id: str, *, size: str = "thumbnail"
+    ) -> tuple[bytes, str] | None:
+        """Fetch raw thumbnail bytes and content-type for an asset UUID."""
+        clean_id = self._validate_uuid(asset_id, "asset_id")
+        if size not in ("thumbnail", "preview"):
+            raise ValueError("Thumbnail size must be 'thumbnail' or 'preview'.")
+        return self._request_bytes(
+            "GET",
+            f"/api/assets/{clean_id}/thumbnail",
+            params={"size": size},
+            allow_404=True,
+        )
 
     def get_server_version(self) -> dict[str, Any]:
         data = self._request_json("GET", "/api/server/version")

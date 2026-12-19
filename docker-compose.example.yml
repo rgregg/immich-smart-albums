@@ -1,5 +1,7 @@
 # Example Docker Compose / Komodo stack for immich-smart-albums.
-# Replace placeholder URL, person names, and secret injection as appropriate.
+# Default mode (`--serve`) launches the built-in web UI + integrated daily scheduler
+# on port 8095 with all album rules and ledger state stored in /data/state.db.
+# No config.yaml is required in web UI mode.
 
 services:
   immich-smart-albums:
@@ -14,41 +16,47 @@ services:
       - ALL
     tmpfs:
       - /tmp
+    ports:
+      - "8095:8095"
     environment:
       TZ: America/Los_Angeles
       IMMICH_URL: https://photos.example.com
       IMMICH_API_KEY: ${IMMICH_API_KEY}
-      CONFIG_PATH: /config/config.yaml
       STATE_PATH: /data/state.db
+      HOST: 0.0.0.0
+      PORT: 8095
       LOG_LEVEL: INFO
-    configs:
-      - source: smart_albums_config
-        target: /config/config.yaml
     volumes:
       - smart_albums_data:/data
 
-configs:
-  smart_albums_config:
-    content: |
-      immich:
-        url: https://photos.example.com
+    # --- Optional: Headless YAML daemon mode instead of Web UI ---
+    # command: ["--daemon"]
+    # configs:
+    #   - source: smart_albums_config
+    #     target: /config/config.yaml
 
-      schedule:
-        time: "03:00"
-        run_on_startup: false
-
-      albums:
-        - key: family-highlights
-          name: Family Highlights
-          create_if_missing: true
-          people:
-            - Alice
-            - Bob
-          match: any
-          media_type: image
-          include_archived: false
-          include_hidden: false
-          max_age_years: 10
+# configs:
+#   smart_albums_config:
+#     content: |
+#       immich:
+#         url: https://photos.example.com
+#
+#       schedule:
+#         time: "03:00"
+#         run_on_startup: false
+#
+#       albums:
+#         - key: family-highlights
+#           name: Family Highlights
+#           create_if_missing: true
+#           people:
+#             - Alice
+#             - Bob
+#           match: any
+#           media_type: image
+#           include_archived: false
+#           include_hidden: false
+#           max_age_years: 10
 
 volumes:
   smart_albums_data:

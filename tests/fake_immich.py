@@ -150,6 +150,27 @@ class FakeImmichServer:
                 },
             )
 
+        if method == "GET" and path.startswith("/api/people/") and path.endswith("/thumbnail"):
+            pid = path[len("/api/people/") : -len("/thumbnail")]
+            for person in self.people:
+                if person["id"] == pid:
+                    return httpx.Response(
+                        200,
+                        content=b"\xff\xd8\xff\xe0FAKEJPEG_PERSON",
+                        headers={"content-type": "image/jpeg"},
+                    )
+            return httpx.Response(404, json={"message": "Not found"})
+
+        if method == "GET" and path.startswith("/api/assets/") and path.endswith("/thumbnail"):
+            aid = path[len("/api/assets/") : -len("/thumbnail")]
+            if aid in self.assets:
+                return httpx.Response(
+                    200,
+                    content=b"RIFF____WEBPFAKE_ASSET",
+                    headers={"content-type": "image/webp"},
+                )
+            return httpx.Response(404, json={"message": "Not found"})
+
         if method == "GET" and path.startswith("/api/people/"):
             pid = path.split("/api/people/", 1)[1]
             for person in self.people:
