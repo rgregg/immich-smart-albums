@@ -20,7 +20,15 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__
-from .config import AlbumConfig, ConfigError, ImmichConfig, load_config
+from .config import (
+    CURATION_FIELD_NAMES,
+    SCREENSAVER_PRESET,
+    AlbumConfig,
+    ConfigError,
+    ImmichConfig,
+    load_config,
+)
+from .curation import ProgressCallback
 from .daemon import (
     DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     compute_next_run,
@@ -28,8 +36,14 @@ from .daemon import (
     write_heartbeat,
 )
 from .immich import ImmichAPIError, ImmichClient
-from .ledger import AppSettings, Ledger, SmartAlbumRecord, validate_album_fields
-from .sync import AlbumSyncResult, sync_album
+from .ledger import (
+    AppSettings,
+    Ledger,
+    SmartAlbumRecord,
+    utc_now_iso,
+    validate_album_fields,
+)
+from .sync import AlbumSyncResult, RebuildAlbumResult, rebuild_album, sync_album
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +77,87 @@ class _PeopleCacheEntry:
 
 
 @dataclass
+class JobState:
+    """In-memory progress tracker for long-running preview, sync, and rebuild jobs."""
+
+    job_id: str
+    kind: str
+    album_key: str | None = None
+    status: str = "running"
+    phase: str = "starting"
+    processed: int = 0
+    total: int = 0
+    cached: int = 0
+    message: str = "Starting..."
+    started_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+    def update_progress(
+        self,
+        phase: str,
+        processed: int,
+        total: int,
+        cached: int,
+        message: str,
+    ) -> None:
+        self.phase = phase
+        self.processed = processed
+        self.total = total
+        self.cached = cached
+        self.message = message
+        self.updated_at = utc_now_iso()
+
+    def mark_completed(self, result: dict[str, Any], message: str = "Completed.") -> None:
+        self.status = "completed"
+        self.phase = "done"
+        self.result = result
+        self.message = message
+        now_iso = utc_now_iso()
+        self.updated_at = now_iso
+        self.finished_at = now_iso
+
+    def mark_failed(self, error: str) -> None:
+        self.status = "failed"
+        self.phase = "error"
+        self.error = error
+        self.message = error
+        now_iso = utc_now_iso()
+        self.updated_at = now_iso
+        self.finished_at = now_iso
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "album_key": self.album_key,
+            "status": self.status,
+            "phase": self.phase,
+            "processed": self.processed,
+            "total": self.total,
+            "cached": self.cached,
+            "message": self.message,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "finished_at": self.finished_at,
+            "result": self.result,
+            "error": self.error,
+        }
+
+
+def _extract_curation_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if "curation" in body:
+        out["curation"] = body["curation"]
+    for field_name in CURATION_FIELD_NAMES:
+        if field_name in body:
+            out[field_name] = body[field_name]
+    return out
+
+
+@dataclass
 class WebRuntime:
     """Shared runtime state for the web app and its integrated daily scheduler."""
 
@@ -86,6 +181,44 @@ class WebRuntime:
     _stop_event: asyncio.Event | None = None
     _wakeup_event: asyncio.Event | None = None
     _people_cache: dict[bool, _PeopleCacheEntry] = field(default_factory=dict)
+    _jobs: dict[str, JobState] = field(default_factory=dict)
+    _job_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+
+    def create_job(
+        self, kind: str, *, album_key: str | None = None, message: str = "Starting..."
+    ) -> JobState:
+        # Prune old completed jobs to keep memory bounded.
+        if len(self._jobs) >= 60:
+            finished = [
+                jid
+                for jid, j in self._jobs.items()
+                if j.status in ("completed", "failed")
+            ]
+            for jid in finished[: max(1, len(finished) - 25)]:
+                self._jobs.pop(jid, None)
+
+        job = JobState(
+            job_id=str(uuid.uuid4()),
+            kind=kind,
+            album_key=album_key,
+            message=message,
+        )
+        self._jobs[job.job_id] = job
+        return job
+
+    def get_job(self, job_id: str) -> JobState | None:
+        return self._jobs.get(job_id)
+
+    def active_jobs(self) -> list[dict[str, Any]]:
+        return [
+            j.to_dict()
+            for j in self._jobs.values()
+            if j.status in ("queued", "running")
+        ]
+
+    def track_job_task(self, task: asyncio.Task[None]) -> None:
+        self._job_tasks.add(task)
+        task.add_done_callback(self._job_tasks.discard)
 
     def make_client(self) -> ImmichClient:
         if self.client_factory is not None:
@@ -179,12 +312,42 @@ class WebRuntime:
         return out, cached
 
     def run_single_album_sync(
-        self, album_cfg: AlbumConfig, *, dry_run: bool
+        self,
+        album_cfg: AlbumConfig,
+        *,
+        dry_run: bool,
+        progress_cb: ProgressCallback | None = None,
     ) -> AlbumSyncResult:
-        with self.make_client() as client, self.open_ledger(read_only=dry_run) as ledger:
-            return sync_album(album_cfg, client, ledger, dry_run=dry_run)
+        # When curation needs visual analysis during dry-run preview, open a writable
+        # SQLite handle solely to cache `asset_metrics` so repeated previews are instant.
+        # `dry_run=True` still guarantees zero writes to `added_assets`, `sync_runs`, or Immich.
+        ledger_ro = dry_run and not album_cfg.curation.needs_visual_analysis
+        with self.make_client() as client, self.open_ledger(read_only=ledger_ro) as ledger:
+            return sync_album(
+                album_cfg,
+                client,
+                ledger,
+                dry_run=dry_run,
+                progress_cb=progress_cb,
+            )
 
-    def run_enabled_albums_sync(self) -> list[AlbumSyncResult]:
+    def run_single_album_rebuild(
+        self,
+        album_cfg: AlbumConfig,
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> RebuildAlbumResult:
+        with self.make_client() as client, self.open_ledger(read_only=False) as ledger:
+            return rebuild_album(
+                album_cfg,
+                client,
+                ledger,
+                progress_cb=progress_cb,
+            )
+
+    def run_enabled_albums_sync(
+        self, *, progress_cb: ProgressCallback | None = None
+    ) -> list[AlbumSyncResult]:
         with self.open_ledger() as ledger:
             albums = [a for a in ledger.list_smart_albums() if a.enabled]
 
@@ -192,10 +355,30 @@ class WebRuntime:
             return []
 
         results: list[AlbumSyncResult] = []
+        total_albums = len(albums)
         with self.make_client() as client, self.open_ledger() as ledger:
             all_people = client.list_people(with_hidden=False)
             all_albums = client.list_albums()
-            for rec in albums:
+            for idx, rec in enumerate(albums, start=1):
+                def _scoped_cb(
+                    phase: str,
+                    processed: int,
+                    total: int,
+                    cached: int,
+                    message: str,
+                    *,
+                    _idx: int = idx,
+                    _name: str = rec.name,
+                ) -> None:
+                    if progress_cb is not None:
+                        progress_cb(
+                            phase,
+                            processed,
+                            total,
+                            cached,
+                            f"[{_idx}/{total_albums} {_name}] {message}",
+                        )
+
                 res = sync_album(
                     rec.to_album_config(),
                     client,
@@ -203,16 +386,24 @@ class WebRuntime:
                     dry_run=False,
                     all_people=all_people,
                     all_albums=all_albums,
+                    progress_cb=_scoped_cb if progress_cb is not None else None,
                 )
                 results.append(res)
         return results
 
-    async def execute_sync_all(self, *, scheduled: bool = False) -> list[AlbumSyncResult]:
+    async def execute_sync_all(
+        self,
+        *,
+        scheduled: bool = False,
+        progress_cb: ProgressCallback | None = None,
+    ) -> list[AlbumSyncResult]:
         async with self.sync_lock:
             self.sync_in_progress = True
             self.sync_target = "all"
             try:
-                results = await asyncio.to_thread(self.run_enabled_albums_sync)
+                results = await asyncio.to_thread(
+                    self.run_enabled_albums_sync, progress_cb=progress_cb
+                )
                 if scheduled:
                     self.last_scheduled_run_at = datetime.now(timezone.utc).isoformat()
                     self.last_scheduled_status = (
@@ -332,6 +523,11 @@ class WebRuntime:
             except asyncio.TimeoutError:
                 self._scheduler_task.cancel()
             self._scheduler_task = None
+        for task in list(self._job_tasks):
+            task.cancel()
+        if self._job_tasks:
+            await asyncio.gather(*list(self._job_tasks), return_exceptions=True)
+            self._job_tasks.clear()
 
 
 async def _read_json_body(request: Request) -> dict[str, Any]:
@@ -434,9 +630,10 @@ def create_app(
         )
 
     async def get_status(_request: Request) -> JSONResponse:
-        def _fetch_status() -> tuple[dict[str, Any], AppSettings]:
+        def _fetch_status() -> tuple[dict[str, Any], AppSettings, int]:
             with runtime.open_ledger() as ledger:
                 settings = ledger.get_app_settings()
+                metrics_count = ledger.get_asset_metrics_count()
 
             immich_status: dict[str, Any] = {
                 "url": runtime.immich_config.url,
@@ -453,9 +650,9 @@ def create_app(
             except Exception as exc:
                 immich_status["error"] = str(exc)
 
-            return immich_status, settings
+            return immich_status, settings, metrics_count
 
-        immich_status, settings = await asyncio.to_thread(_fetch_status)
+        immich_status, settings, metrics_count = await asyncio.to_thread(_fetch_status)
         next_run = runtime.next_run_at
         if next_run is None and settings.schedule_enabled:
             next_run = compute_next_run(datetime.now(), settings.to_schedule_config())
@@ -476,6 +673,9 @@ def create_app(
                 },
                 "sync_in_progress": runtime.sync_in_progress,
                 "sync_target": runtime.sync_target,
+                "active_jobs": runtime.active_jobs(),
+                "metrics_cached_count": metrics_count,
+                "screensaver_preset": SCREENSAVER_PRESET,
             }
         )
 
@@ -630,6 +830,7 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=400)
 
         def _create() -> dict[str, Any]:
+            curation_kwargs = _extract_curation_kwargs(body)
             with runtime.open_ledger() as ledger:
                 rec = ledger.create_smart_album(
                     key=body.get("key"),
@@ -645,6 +846,7 @@ def create_app(
                     max_age_years=(
                         body["max_age_years"] if "max_age_years" in body else 10.0
                     ),
+                    **curation_kwargs,
                 )
                 tracked = ledger.get_tracked_counts()
                 latest = ledger.get_latest_sync_runs()
@@ -667,7 +869,7 @@ def create_app(
 
         def _update() -> dict[str, Any]:
             with runtime.open_ledger() as ledger:
-                kwargs: dict[str, Any] = {}
+                kwargs: dict[str, Any] = _extract_curation_kwargs(body)
                 if "name" in body:
                     kwargs["name"] = body["name"]
                 if "people" in body:
@@ -722,9 +924,18 @@ def create_app(
             {"deleted": True, "key": key, "ledger_cleared": clear_ledger}
         )
 
+    async def get_job(request: Request) -> JSONResponse:
+        job_id = request.path_params["job_id"]
+        job = runtime.get_job(job_id)
+        if job is None:
+            return JSONResponse({"error": f"Job {job_id!r} not found."}, status_code=404)
+        return JSONResponse({"job": job.to_dict()})
+
     async def preview_album(request: Request) -> JSONResponse:
+        run_async = _parse_bool_query(request.query_params.get("async"), False)
         try:
             body = await _read_json_body(request)
+            curation_kwargs = _extract_curation_kwargs(body)
             validated = validate_album_fields(
                 name=body.get("name"),
                 people=body.get("people") or [],
@@ -738,6 +949,7 @@ def create_app(
                 max_age_years=(
                     body["max_age_years"] if "max_age_years" in body else 10.0
                 ),
+                **curation_kwargs,
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -754,7 +966,38 @@ def create_app(
             include_archived=validated["include_archived"],
             include_hidden=validated["include_hidden"],
             max_age_years=validated["max_age_years"],
+            curation=validated["curation"],
         )
+
+        if run_async:
+            job = runtime.create_job(
+                "preview",
+                album_key=preview_key,
+                message=f"Starting preview for {album_cfg.name}...",
+            )
+
+            async def _runner() -> None:
+                try:
+                    res = await asyncio.to_thread(
+                        runtime.run_single_album_sync,
+                        album_cfg,
+                        dry_run=True,
+                        progress_cb=job.update_progress,
+                    )
+                    if res.ok:
+                        job.mark_completed(
+                            {"preview": res.to_dict()},
+                            message="Preview complete.",
+                        )
+                    else:
+                        job.mark_failed(res.error or "Preview failed.")
+                except Exception as exc:
+                    job.mark_failed(str(exc))
+
+            runtime.track_job_task(asyncio.create_task(_runner()))
+            return JSONResponse(
+                {"job_id": job.job_id, "job": job.to_dict()}, status_code=202
+            )
 
         result = await asyncio.to_thread(
             runtime.run_single_album_sync, album_cfg, dry_run=True
@@ -764,6 +1007,7 @@ def create_app(
 
     async def dry_run_album(request: Request) -> JSONResponse:
         key = request.path_params["key"]
+        run_async = _parse_bool_query(request.query_params.get("async"), False)
 
         def _load() -> SmartAlbumRecord | None:
             with runtime.open_ledger(read_only=True) as ledger:
@@ -775,6 +1019,36 @@ def create_app(
                 {"error": f"Smart album {key!r} not found."}, status_code=404
             )
 
+        if run_async:
+            job = runtime.create_job(
+                "dry_run",
+                album_key=key,
+                message=f"Starting dry-run preview for {rec.name}...",
+            )
+
+            async def _runner() -> None:
+                try:
+                    res = await asyncio.to_thread(
+                        runtime.run_single_album_sync,
+                        rec.to_album_config(),
+                        dry_run=True,
+                        progress_cb=job.update_progress,
+                    )
+                    if res.ok:
+                        job.mark_completed(
+                            {"result": res.to_dict()},
+                            message="Dry-run preview complete.",
+                        )
+                    else:
+                        job.mark_failed(res.error or "Dry-run preview failed.")
+                except Exception as exc:
+                    job.mark_failed(str(exc))
+
+            runtime.track_job_task(asyncio.create_task(_runner()))
+            return JSONResponse(
+                {"job_id": job.job_id, "job": job.to_dict()}, status_code=202
+            )
+
         result = await asyncio.to_thread(
             runtime.run_single_album_sync, rec.to_album_config(), dry_run=True
         )
@@ -782,6 +1056,7 @@ def create_app(
 
     async def sync_one_album(request: Request) -> JSONResponse:
         key = request.path_params["key"]
+        run_async = _parse_bool_query(request.query_params.get("async"), False)
 
         def _load() -> SmartAlbumRecord | None:
             with runtime.open_ledger() as ledger:
@@ -793,10 +1068,50 @@ def create_app(
                 {"error": f"Smart album {key!r} not found."}, status_code=404
             )
 
-        if runtime.sync_lock.locked():
+        if runtime.sync_in_progress or runtime.sync_lock.locked():
             return JSONResponse(
                 {"error": "Another sync is already in progress. Please wait."},
                 status_code=409,
+            )
+
+        if run_async:
+            runtime.sync_in_progress = True
+            runtime.sync_target = key
+            job = runtime.create_job(
+                "sync",
+                album_key=key,
+                message=f"Starting sync for {rec.name}...",
+            )
+
+            async def _runner() -> None:
+                try:
+                    async with runtime.sync_lock:
+                        result = await asyncio.to_thread(
+                            runtime.run_single_album_sync,
+                            rec.to_album_config(),
+                            dry_run=False,
+                            progress_cb=job.update_progress,
+                        )
+                    album = await asyncio.to_thread(
+                        runtime.get_enriched_album_sync, key
+                    )
+                    job.mark_completed(
+                        {"result": result.to_dict(), "album": album},
+                        message=(
+                            f"Sync complete: added {result.added_count:,} photo(s)."
+                            if result.ok
+                            else (result.error or "Sync completed with errors.")
+                        ),
+                    )
+                except Exception as exc:
+                    job.mark_failed(str(exc))
+                finally:
+                    runtime.sync_in_progress = False
+                    runtime.sync_target = None
+
+            runtime.track_job_task(asyncio.create_task(_runner()))
+            return JSONResponse(
+                {"job_id": job.job_id, "job": job.to_dict()}, status_code=202
             )
 
         async with runtime.sync_lock:
@@ -813,11 +1128,121 @@ def create_app(
         album = await asyncio.to_thread(runtime.get_enriched_album_sync, key)
         return JSONResponse({"result": result.to_dict(), "album": album})
 
-    async def sync_all(_request: Request) -> JSONResponse:
-        if runtime.sync_lock.locked():
+    async def rebuild_one_album(request: Request) -> JSONResponse:
+        key = request.path_params["key"]
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        if body.get("confirm") is not True:
+            return JSONResponse(
+                {
+                    "error": 'Rebuilding an album requires explicit confirmation: {"confirm": true}.'
+                },
+                status_code=400,
+            )
+
+        def _load() -> SmartAlbumRecord | None:
+            with runtime.open_ledger() as ledger:
+                return ledger.get_smart_album(key)
+
+        rec = await asyncio.to_thread(_load)
+        if rec is None:
+            return JSONResponse(
+                {"error": f"Smart album {key!r} not found."}, status_code=404
+            )
+
+        if runtime.sync_in_progress or runtime.sync_lock.locked():
+            return JSONResponse(
+                {"error": "Another sync or rebuild is already in progress. Please wait."},
+                status_code=409,
+            )
+
+        runtime.sync_in_progress = True
+        runtime.sync_target = key
+        job = runtime.create_job(
+            "rebuild",
+            album_key=key,
+            message=f"Starting rebuild for {rec.name}...",
+        )
+
+        async def _runner() -> None:
+            try:
+                async with runtime.sync_lock:
+                    rebuild_res = await asyncio.to_thread(
+                        runtime.run_single_album_rebuild,
+                        rec.to_album_config(),
+                        progress_cb=job.update_progress,
+                    )
+                album = await asyncio.to_thread(runtime.get_enriched_album_sync, key)
+                payload = rebuild_res.to_dict()
+                payload["album"] = album
+                if rebuild_res.ok:
+                    job.mark_completed(
+                        payload,
+                        message=(
+                            f"Rebuild complete: removed {rebuild_res.removed_from_album_count:,} "
+                            f"old entries and added {rebuild_res.sync_result.added_count:,} curated photo(s)."
+                        ),
+                    )
+                else:
+                    job.mark_failed(
+                        rebuild_res.sync_result.error or "Rebuild completed with errors."
+                    )
+            except Exception as exc:
+                job.mark_failed(str(exc))
+            finally:
+                runtime.sync_in_progress = False
+                runtime.sync_target = None
+
+        runtime.track_job_task(asyncio.create_task(_runner()))
+        return JSONResponse(
+            {"job_id": job.job_id, "job": job.to_dict()}, status_code=202
+        )
+
+    async def sync_all(request: Request) -> JSONResponse:
+        run_async = _parse_bool_query(request.query_params.get("async"), False)
+        if runtime.sync_in_progress or runtime.sync_lock.locked():
             return JSONResponse(
                 {"error": "A sync is already in progress. Please wait."},
                 status_code=409,
+            )
+
+        if run_async:
+            runtime.sync_in_progress = True
+            runtime.sync_target = "all"
+            job = runtime.create_job(
+                "sync_all",
+                album_key=None,
+                message="Starting sync across all enabled albums...",
+            )
+
+            async def _runner() -> None:
+                try:
+                    results = await runtime.execute_sync_all(
+                        scheduled=False, progress_cb=job.update_progress
+                    )
+                    succeeded = sum(1 for r in results if r.ok)
+                    failed = len(results) - succeeded
+                    job.mark_completed(
+                        {
+                            "results": [r.to_dict() for r in results],
+                            "total_albums": len(results),
+                            "succeeded": succeeded,
+                            "failed": failed,
+                        },
+                        message=f"Sync complete: {succeeded}/{len(results)} album(s) succeeded.",
+                    )
+                except Exception as exc:
+                    job.mark_failed(str(exc))
+                finally:
+                    runtime.sync_in_progress = False
+                    runtime.sync_target = None
+
+            runtime.track_job_task(asyncio.create_task(_runner()))
+            return JSONResponse(
+                {"job_id": job.job_id, "job": job.to_dict()}, status_code=202
             )
 
         try:
@@ -886,6 +1311,7 @@ def create_app(
         Route("/healthz", healthz, methods=["GET"]),
         Route("/api/status", get_status, methods=["GET"]),
         Route("/api/settings", put_settings, methods=["PUT"]),
+        Route("/api/jobs/{job_id}", get_job, methods=["GET"]),
         Route("/api/immich/people", get_immich_people, methods=["GET"]),
         Route(
             "/api/immich/people/{person_id:path}/thumbnail",
@@ -903,6 +1329,7 @@ def create_app(
         Route("/api/albums/preview", preview_album, methods=["POST"]),
         Route("/api/albums/{key}/dry-run", dry_run_album, methods=["POST"]),
         Route("/api/albums/{key}/sync", sync_one_album, methods=["POST"]),
+        Route("/api/albums/{key}/rebuild", rebuild_one_album, methods=["POST"]),
         Route("/api/albums/{key}/reset-ledger", reset_ledger, methods=["POST"]),
         Route("/api/albums/{key}", update_album, methods=["PUT"]),
         Route("/api/albums/{key}", delete_album, methods=["DELETE"]),

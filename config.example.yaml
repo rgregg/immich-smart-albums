@@ -42,6 +42,21 @@ albums:
     include_hidden: false
     # Rolling lookback window in years from current UTC time, or null for all time (default: 10).
     max_age_years: 10
+    # Optional 100% local curation, burst deduplication, and screensaver filters:
+    curation_enabled: false
+    # favorites_only: false
+    # prioritize_favorites: true
+    # skip_screenshots: true
+    # orientation: landscape      # "any" | "landscape" | "portrait"
+    # min_width: 1200
+    # min_height: 800
+    # prefer_multiple_people: true
+    # dedup_enabled: true
+    # burst_window_minutes: 15
+    # similarity_threshold: 12    # 0..64 perceptual hash Hamming distance (Tight=8, Balanced=12, Aggressive=18)
+    # max_per_cluster: 1
+    # max_per_day: 4
+    # min_quality_score: 35       # 0..100 local sharpness/exposure/contrast score
 
   # Example 2: Photos containing both Alice AND Bob together, no age limit.
   # - key: alice-and-bob-together

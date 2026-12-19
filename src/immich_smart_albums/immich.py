@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import httpx
 
@@ -46,6 +46,10 @@ class ImmichClient:
                 headers=headers,
                 timeout=timeout,
                 verify=verify_ssl,
+                limits=httpx.Limits(
+                    max_connections=20,
+                    max_keepalive_connections=12,
+                ),
             )
 
     def close(self) -> None:
@@ -277,14 +281,16 @@ class ImmichClient:
         asset_ids: Sequence[str],
         *,
         batch_size: int = 500,
+        progress_cb: Callable[[int, int], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Add assets to an album in batches and return per-asset results."""
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
         results: list[dict[str, Any]] = []
         ids_list = list(asset_ids)
+        total = len(ids_list)
 
-        for start in range(0, len(ids_list), batch_size):
+        for start in range(0, total, batch_size):
             chunk = ids_list[start : start + batch_size]
             data = self._request_json(
                 "PUT",
@@ -296,6 +302,42 @@ class ImmichClient:
                     f"Unexpected response from PUT /api/albums/{album_id}/assets"
                 )
             results.extend(data)
+            if progress_cb is not None:
+                progress_cb(min(start + len(chunk), total), total)
+        return results
+
+    def remove_assets_from_album(
+        self,
+        album_id: str,
+        asset_ids: Sequence[str],
+        *,
+        batch_size: int = 500,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Remove assets from an album ONLY (never deletes assets from library).
+
+        Calls `DELETE /api/albums/{album_id}/assets` with `{"ids": [...]}` in batches.
+        """
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        results: list[dict[str, Any]] = []
+        ids_list = list(asset_ids)
+        total = len(ids_list)
+
+        for start in range(0, total, batch_size):
+            chunk = ids_list[start : start + batch_size]
+            data = self._request_json(
+                "DELETE",
+                f"/api/albums/{album_id}/assets",
+                json_body={"ids": chunk},
+            )
+            if not isinstance(data, list):
+                raise ImmichAPIError(
+                    f"Unexpected response from DELETE /api/albums/{album_id}/assets"
+                )
+            results.extend(data)
+            if progress_cb is not None:
+                progress_cb(min(start + len(chunk), total), total)
         return results
 
     def search_metadata(

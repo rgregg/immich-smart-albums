@@ -51,6 +51,8 @@
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
     <main class="main-content">
+      <div id="global-job-banner" class="global-job-banner hidden"></div>
+
       <div id="albums-empty" class="empty-state hidden">
         <h2>No smart albums configured yet</h2>
         <p>Create your first smart album to pick people from Immich, preview matching photos, and keep it synced automatically.</p>
@@ -142,10 +144,111 @@
           </label>
         </div>
 
+        <!-- Local Curation & Screensaver Quality -->
+        <section class="curation-section" aria-label="Curation and screensaver quality">
+          <div class="curation-header">
+            <div>
+              <h3>Curation &amp; Screensaver Quality</h3>
+              <p class="muted small" style="margin: 2px 0 0;">
+                100% local on-server filtering, quality scoring, and burst deduplication (no external AI APIs).
+              </p>
+            </div>
+            <div class="curation-header-actions">
+              <button id="btn-screensaver-preset" class="btn btn-secondary btn-sm" type="button" title="Apply recommended settings for horizontal TV / tablet screensavers">
+                ✦ Apply Screensaver Preset
+              </button>
+            </div>
+          </div>
+
+          <label class="checkbox-card curation-master-toggle">
+            <input type="checkbox" id="form-curation-enabled" />
+            <span><strong>Enable local photo curation &amp; burst deduplication</strong></span>
+          </label>
+
+          <div id="curation-fields" class="curation-fields hidden">
+            <div class="curation-subhead">Metadata &amp; Screensaver Filters</div>
+            <div class="checkbox-grid">
+              <label class="checkbox-card" title="Skips screenshots and PNG/GIF graphics lacking camera EXIF while preserving camera photos">
+                <input type="checkbox" id="form-skip-screenshots" checked />
+                <span>Skip screenshots &amp; graphics</span>
+              </label>
+              <label class="checkbox-card" title="Keep only photos marked as Favorite in Immich">
+                <input type="checkbox" id="form-favorites-only" />
+                <span>Favorites only</span>
+              </label>
+              <label class="checkbox-card" title="Give Immich favorites a strong ranking boost so they win burst clusters and daily caps">
+                <input type="checkbox" id="form-prioritize-favorites" checked />
+                <span>Prioritize favorites</span>
+              </label>
+              <label class="checkbox-card" title="Boost photos containing 2 or more of the album's selected people">
+                <input type="checkbox" id="form-prefer-multiple-people" checked />
+                <span>Prefer multiple people together</span>
+              </label>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="form-group">
+                <label for="form-orientation">Orientation</label>
+                <select id="form-orientation" title="Effective orientation accounting for EXIF rotation">
+                  <option value="any">Any orientation</option>
+                  <option value="landscape">Landscape (horizontal)</option>
+                  <option value="portrait">Portrait (vertical)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="form-min-width">Min Width (px)</label>
+                <input type="number" id="form-min-width" min="1" step="1" placeholder="No minimum" title="Minimum effective image width in pixels (e.g. 1200)" />
+              </div>
+              <div class="form-group">
+                <label for="form-min-height">Min Height (px)</label>
+                <input type="number" id="form-min-height" min="1" step="1" placeholder="No minimum" title="Minimum effective image height in pixels (e.g. 800)" />
+              </div>
+            </div>
+
+            <div class="curation-subhead">Burst &amp; Visual Similarity Deduplication</div>
+            <label class="checkbox-card" title="Cluster visually similar shots taken within the burst window (and Immich stacks/duplicates) and keep only the sharpest/best">
+              <input type="checkbox" id="form-dedup-enabled" checked />
+              <span>Collapse similar burst shots (perceptual hash clustering)</span>
+            </label>
+
+            <div id="dedup-subfields" class="form-grid-3">
+              <div class="form-group">
+                <label for="form-burst-window">Burst Window (min)</label>
+                <input type="number" id="form-burst-window" min="1" step="1" value="15" title="Rolling time gap in minutes to consider photos part of the same moment" />
+              </div>
+              <div class="form-group">
+                <label for="form-similarity-threshold">Similarity Threshold (0–64)</label>
+                <input type="number" id="form-similarity-threshold" min="0" max="64" step="1" value="12" title="Max 64-bit perceptual hash distance. Lower keeps more shots; higher collapses more similar poses." />
+                <div class="preset-chips">
+                  <button type="button" class="chip-btn sim-preset" data-sim="8">Tight (8)</button>
+                  <button type="button" class="chip-btn sim-preset" data-sim="12">Balanced (12)</button>
+                  <button type="button" class="chip-btn sim-preset" data-sim="18">Aggressive (18)</button>
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="form-max-per-cluster">Max per Cluster</label>
+                <input type="number" id="form-max-per-cluster" min="1" step="1" value="1" title="Keep only the top N photo(s) from each similar burst cluster" />
+              </div>
+            </div>
+
+            <div class="curation-subhead">Daily Diversity &amp; Local Image Quality</div>
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label for="form-max-per-day">Max Photos per Day</label>
+                <input type="number" id="form-max-per-day" min="1" step="1" placeholder="Unlimited" title="Cap curated photos per local calendar day, picking top distinct moments" />
+              </div>
+              <div class="form-group">
+                <label for="form-min-quality">Min Quality Score (0–100)</label>
+                <input type="number" id="form-min-quality" min="0" max="100" step="1" placeholder="Off" title="Drops blurry, pitch-black, blown-out, or ultra-flat duds below this local sharpness/exposure/contrast score (35 recommended)" />
+              </div>
+            </div>
+          </div>
+        </section>
+
         <div class="preview-section">
           <div class="preview-actions">
             <button id="btn-modal-preview" class="btn btn-secondary" type="button">Preview Matches (Dry Run)</button>
-            <span class="muted small">Read-only preview — does not modify Immich or save changes.</span>
+            <span class="muted small">Read-only preview — does not modify Immich or save album rules (caches thumbnail analysis for instant re-previews).</span>
           </div>
           <div id="modal-preview-result" class="preview-box hidden"></div>
         </div>
@@ -195,6 +298,16 @@
           </table>
         </div>
 
+        <div id="rebuild-zone" class="warn-zone hidden">
+          <div>
+            <h3>Replace Album Contents &amp; Re-sync (Rebuild)</h3>
+            <p class="muted small">
+              Unlinks existing entries from <strong id="rebuild-zone-name"></strong> in Immich (library photos are never deleted), resets its ledger, and re-populates it using your current curation rules.
+            </p>
+          </div>
+          <button id="btn-open-rebuild" class="btn btn-warn btn-sm" type="button">Rebuild Album…</button>
+        </div>
+
         <div id="danger-zone" class="danger-zone hidden">
           <div>
             <h3>Reset Album Ledger</h3>
@@ -204,6 +317,26 @@
             </p>
           </div>
           <button id="btn-reset-ledger" class="btn btn-danger btn-sm" type="button">Reset Ledger…</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rebuild Album Confirmation Modal -->
+  <div id="rebuild-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rebuild-title">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="rebuild-title">Rebuild Immich Album</h2>
+        <button class="icon-btn" type="button" data-close="rebuild-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p>Replace album contents and re-sync <strong id="rebuild-album-name"></strong>?</p>
+        <p class="muted small">
+          This removes photos from the Immich album only (never deletes photos from your library), resets this album's ledger, and re-populates it using your current curation rules.
+        </p>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close="rebuild-modal">Cancel</button>
+          <button id="btn-confirm-rebuild" class="btn btn-warn" type="button">Rebuild Album</button>
         </div>
       </div>
     </div>

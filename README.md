@@ -4,7 +4,13 @@ Lightweight Python web app, CLI, and daily scheduler container that creates and 
 
 ## Features
 
-- **Built-in Web UI (`--serve`, default)**: Manage one or more independent smart albums directly from your browser — searchable Immich people picker with face thumbnails, pick an existing Immich album or create a new one, preview dry-run matches (with up to 12 sample thumbnails) before saving, trigger on-demand syncs, inspect run history, and configure the daily schedule.
+- **Built-in Web UI (`--serve`, default)**: Manage one or more independent smart albums directly from your browser — searchable Immich people picker with face thumbnails, pick an existing Immich album or create a new one, one-click **Screensaver Preset**, live async progress bars, funnel & collapsed burst previews, on-demand sync/rebuild, run history, and daily schedule controls.
+- **100% Local Photo Curation & Burst Deduplication**: Zero external AI APIs — runs entirely on your server using Pillow:
+  - **Screensaver & metadata filters**: `favorites_only`, `prioritize_favorites`, `skip_screenshots` (preserving real camera photos), EXIF-aware `orientation` (`any` / `landscape` / `portrait`), `min_width` / `min_height`, and `prefer_multiple_people`.
+  - **Perceptual hash burst clustering**: Computes 64-bit dHash + DCT pHash locally on Immich thumbnails, groups rolling time bursts plus Immich `stackId`/`duplicateId` sets using greedy medoid clustering (no runaway chaining), and keeps only the best shot(s) per moment (`max_per_cluster`) and per local calendar day (`max_per_day`).
+  - **Local visual quality scoring**: Scores sharpness (Laplacian variance), exposure, and contrast on a 0–100 scale (`min_quality_score`) to drop blurry, pitch-black, blown-out, or ultra-flat shots.
+  - **Persistent SQLite metrics cache (`asset_metrics`)**: Analyzes uncached thumbnails with bounded concurrency and saves batches to `/data/state.db` so repeated dry-run previews while tuning thresholds complete in seconds with zero thumbnail re-downloads.
+- **Safe Album Rebuild**: Replace an album's contents with newly curated rules via `POST /api/albums/{key}/rebuild` (calls `DELETE /api/albums/{id}/assets` to unlink from the album only — never deletes photos from your library), resets that album's ledger, and re-syncs with live progress.
 - **Flexible smart-album rules**: Match one or more Immich people with `any` (OR) or `all` (AND) logic, filter by media type (`image`, `video`, `all`), exclude archived/hidden/locked/trashed assets, and apply a rolling `max_age_years` window (with leap-year Feb 29 safety).
 - **Never re-adds removed photos**: Records every synced and pre-existing album asset in a persistent SQLite ledger (`/data/state.db`). If you curate an album in Immich and remove unwanted photos, subsequent syncs permanently skip them.
 - **Late face-tag friendly**: Assets that do not match your criteria are never written to the ledger, so photos whose faces are tagged or merged later are automatically added on the next sync.
@@ -22,6 +28,7 @@ SQLite (WAL mode) stores all durable state in one volume-backed database:
   - **Pre-existing album assets** are seeded with `source='existing'` on the first live run so photos that were already in the album stay excluded if removed later.
   - **Newly added assets** are recorded with `source='synced'` only when Immich reports `success: true` or `error: "duplicate"` in `PUT /api/albums/{id}/assets`. Failed additions are never recorded and will be retried on the next run.
   - **Non-matching assets** are never recorded, so late face recognition/merging still picks them up automatically.
+- `asset_metrics(asset_id, dhash, phash, sharpness, brightness, contrast, quality_score, computed_at)`: Persistent cache of local perceptual hashes and visual quality scores so repeated previews and daily runs avoid re-downloading thumbnails.
 - `sync_runs`: Audit log of every live sync run per album (counts, timestamps, status, and errors).
 
 ## Web UI & Integrated Daily Scheduler (`--serve`)
@@ -58,10 +65,12 @@ If `CONFIG_PATH` points to an existing YAML file on first boot and `smart_albums
 | `POST /api/albums` | Create a smart-album rule |
 | `PUT /api/albums/{key}` | Update a smart-album rule (preserves `key` and ledger) |
 | `DELETE /api/albums/{key}` | Delete a rule (`?clear_ledger=true` optional; never deletes Immich albums/photos) |
-| `POST /api/albums/preview` | Read-only dry-run preview for an arbitrary unsaved album payload (+ up to 12 sample thumbnails) |
-| `POST /api/albums/{key}/dry-run` | Read-only dry-run for a saved smart album |
-| `POST /api/albums/{key}/sync` | Run a live sync for one smart album |
-| `POST /api/sync-all` | Run a live sync for all enabled smart albums |
+| `POST /api/albums/preview` | Read-only dry-run preview (`?async=1` supported) with funnel summary, sample winners, and collapsed burst previews |
+| `POST /api/albums/{key}/dry-run` | Read-only dry-run for a saved smart album (`?async=1` supported) |
+| `POST /api/albums/{key}/sync` | Run a live sync for one smart album (`?async=1` supported) |
+| `POST /api/albums/{key}/rebuild` | Safely unlink existing album entries (`DELETE /api/albums/{id}/assets` only), reset album ledger, and re-sync asynchronously (requires `{"confirm": true}`) |
+| `POST /api/sync-all` | Run a live sync for all enabled smart albums (`?async=1` supported) |
+| `GET /api/jobs/{job_id}` | Poll live progress (`phase`, `processed`, `total`, `cached`, `message`, `result`) for async preview/sync/rebuild jobs |
 | `GET /api/runs` | Recent sync run history (`?album_key=...&limit=50`) |
 | `POST /api/albums/{key}/reset-ledger` | Clear `added_assets` for an album (requires `{"confirm": true}`) |
 

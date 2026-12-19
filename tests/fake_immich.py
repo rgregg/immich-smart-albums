@@ -18,23 +18,48 @@ def make_asset(
     people: list[str] | None = None,
     asset_type: str = "IMAGE",
     file_created_at: str = "2025-06-15T12:00:00.000Z",
+    local_date_time: str | None = None,
     is_archived: bool = False,
     is_trashed: bool = False,
+    is_favorite: bool = False,
     visibility: str | None = None,
+    original_file_name: str = "IMG_0001.JPG",
+    original_mime_type: str = "image/jpeg",
+    exif_info: dict[str, Any] | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    stack_id: str | None = None,
+    stack: dict[str, Any] | None = None,
+    duplicate_id: str | None = None,
 ) -> dict[str, Any]:
     if visibility is None:
         visibility = "archive" if is_archived else "timeline"
-    return {
+    asset: dict[str, Any] = {
         "id": asset_id,
         "type": asset_type,
+        "originalFileName": original_file_name,
+        "originalMimeType": original_mime_type,
         "fileCreatedAt": file_created_at,
-        "localDateTime": file_created_at,
+        "localDateTime": local_date_time or file_created_at,
         "createdAt": file_created_at,
         "isArchived": is_archived,
         "isTrashed": is_trashed,
+        "isFavorite": is_favorite,
         "visibility": visibility,
+        "duplicateId": duplicate_id,
         "_people": list(people or []),
     }
+    if exif_info is not None:
+        asset["exifInfo"] = dict(exif_info)
+    if width is not None:
+        asset["width"] = width
+    if height is not None:
+        asset["height"] = height
+    if stack_id is not None:
+        asset["stackId"] = stack_id
+    if stack is not None:
+        asset["stack"] = dict(stack)
+    return asset
 
 
 def _parse_iso(raw: str) -> datetime:
@@ -50,11 +75,13 @@ class FakeImmichServer:
     albums: dict[str, dict[str, Any]] = field(default_factory=dict)
     album_assets: dict[str, list[str]] = field(default_factory=dict)
     assets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    asset_thumbnails: dict[str, bytes] = field(default_factory=dict)
     search_page_size: int = 1000
     people_page_size: int = 500
     embed_album_assets_in_get: bool = False
     leaky_search_filters: bool = False
     failing_asset_adds: dict[str, str] = field(default_factory=dict)
+    failing_asset_removals: dict[str, str] = field(default_factory=dict)
     force_pagination_loop: bool = False
     requests_log: list[tuple[str, str, dict[str, Any] | None]] = field(default_factory=list)
 
@@ -69,8 +96,12 @@ class FakeImmichServer:
         self.people.append(person)
         return person
 
-    def add_asset(self, asset: dict[str, Any]) -> None:
+    def add_asset(
+        self, asset: dict[str, Any], *, thumbnail_bytes: bytes | None = None
+    ) -> None:
         self.assets[asset["id"]] = asset
+        if thumbnail_bytes is not None:
+            self.asset_thumbnails[asset["id"]] = thumbnail_bytes
 
     def add_album(
         self,
@@ -113,8 +144,17 @@ class FakeImmichServer:
         transport = httpx.MockTransport(self._handle_request)
         return httpx.Client(base_url=base_url, transport=transport)
 
-    def _public_asset(self, asset: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in asset.items() if not k.startswith("_")}
+    def _public_asset(
+        self, asset: dict[str, Any], *, with_people: bool = False
+    ) -> dict[str, Any]:
+        out = {k: v for k, v in asset.items() if not k.startswith("_")}
+        if with_people:
+            people_by_id = {p["id"]: p for p in self.people}
+            out["people"] = [
+                people_by_id.get(pid, {"id": pid, "name": ""})
+                for pid in asset.get("_people", [])
+            ]
+        return out
 
     def _handle_request(self, request: httpx.Request) -> httpx.Response:
         method = request.method
@@ -164,6 +204,10 @@ class FakeImmichServer:
         if method == "GET" and path.startswith("/api/assets/") and path.endswith("/thumbnail"):
             aid = path[len("/api/assets/") : -len("/thumbnail")]
             if aid in self.assets:
+                custom = self.asset_thumbnails.get(aid)
+                if custom is not None:
+                    ctype = "image/jpeg" if custom.startswith(b"\xff\xd8") else "image/png"
+                    return httpx.Response(200, content=custom, headers={"content-type": ctype})
                 return httpx.Response(
                     200,
                     content=b"RIFF____WEBPFAKE_ASSET",
@@ -236,6 +280,33 @@ class FakeImmichServer:
             self.albums[aid]["assetCount"] = len(current)
             return httpx.Response(200, json=results)
 
+        if method == "DELETE" and path.startswith("/api/albums/") and path.endswith("/assets"):
+            aid = path[len("/api/albums/") : -len("/assets")]
+            if aid not in self.albums:
+                return httpx.Response(404, json={"message": "Album not found"})
+            assert body is not None
+            ids = body.get("ids", [])
+            current = self.album_assets.setdefault(aid, [])
+            results = []
+            for asset_id in ids:
+                if asset_id in self.failing_asset_removals:
+                    results.append(
+                        {
+                            "id": asset_id,
+                            "success": False,
+                            "error": self.failing_asset_removals[asset_id],
+                        }
+                    )
+                elif asset_id in current:
+                    current.remove(asset_id)
+                    results.append({"id": asset_id, "success": True})
+                else:
+                    results.append(
+                        {"id": asset_id, "success": False, "error": "not_found"}
+                    )
+            self.albums[aid]["assetCount"] = len(current)
+            return httpx.Response(200, json=results)
+
         if method == "POST" and path == "/api/search/metadata":
             assert body is not None
             return self._handle_search_metadata(body)
@@ -298,7 +369,11 @@ class FakeImmichServer:
 
         candidates.sort(key=lambda a: a["id"])
         start = (page - 1) * size
-        page_items = [self._public_asset(a) for a in candidates[start : start + size]]
+        with_people = bool(body.get("withPeople", False))
+        page_items = [
+            self._public_asset(a, with_people=with_people)
+            for a in candidates[start : start + size]
+        ]
         has_next = (start + size) < len(candidates)
 
         if self.force_pagination_loop and page_items:

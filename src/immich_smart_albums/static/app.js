@@ -1,6 +1,23 @@
 (() => {
   "use strict";
 
+  const DEFAULT_SCREENSAVER_PRESET = {
+    curation_enabled: true,
+    favorites_only: false,
+    prioritize_favorites: true,
+    skip_screenshots: true,
+    orientation: "landscape",
+    min_width: 1200,
+    min_height: 800,
+    prefer_multiple_people: true,
+    dedup_enabled: true,
+    burst_window_minutes: 15,
+    similarity_threshold: 12,
+    max_per_cluster: 1,
+    max_per_day: 4,
+    min_quality_score: 35,
+  };
+
   const state = {
     status: null,
     albums: [],
@@ -10,6 +27,7 @@
     selectedPeople: [], // array of UUIDs or names
     cardBanners: new Map(), // albumKey -> html string
     deleteTarget: null,
+    rebuildTarget: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -134,30 +152,219 @@
     }
   }
 
+  function formatNumber(n) {
+    if (n == null || Number.isNaN(Number(n))) return "0";
+    return Number(n).toLocaleString();
+  }
+
+  function renderJobProgressHtml(job, title = "Working…") {
+    const phaseLabels = {
+      starting: "Starting",
+      searching: "Searching Immich",
+      filtering: "Metadata Filters",
+      analyzing: "Analyzing Thumbnails",
+      clustering: "Burst Clustering",
+      removing: "Removing Old Entries",
+      adding: "Adding Photos",
+      done: "Done",
+      error: "Error",
+    };
+    const phaseLabel = phaseLabels[job?.phase] || job?.phase || "Running";
+    const total = Number(job?.total || 0);
+    const processed = Number(job?.processed || 0);
+    const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((processed / total) * 100))) : null;
+    const fillHtml =
+      pct !== null
+        ? `<div class="progress-fill" style="width:${pct}%"></div>`
+        : `<div class="progress-fill indeterminate"></div>`;
+    const pctText = pct !== null ? `<strong>${pct}%</strong>` : `<span class="spinner"></span>`;
+    return `
+      <div class="job-progress">
+        <div class="job-progress-head">
+          <div>
+            <strong>${escapeHtml(title)}</strong>
+            <span class="job-phase-pill">${escapeHtml(phaseLabel)}</span>
+          </div>
+          <div>${pctText}</div>
+        </div>
+        <div class="progress-track">${fillHtml}</div>
+        <div class="muted small">${escapeHtml(job?.message || "Working…")}</div>
+      </div>
+    `;
+  }
+
+  async function pollJob(jobId, onUpdate) {
+    while (true) {
+      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = data.job;
+      if (onUpdate) onUpdate(job);
+      if (job.status === "completed") return job;
+      if (job.status === "failed") {
+        throw new Error(job.error || job.message || "Background job failed.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
+
   function buildCriteriaPills(album) {
     const pills = [];
     const n = (album.people || []).length;
     const matchLabel = album.match_mode === "all" ? `All of ${n}` : `Any of ${n}`;
-    pills.push(`${matchLabel} ${n === 1 ? "person" : "people"}`);
+    pills.push({ text: `${matchLabel} ${n === 1 ? "person" : "people"}` });
 
-    if (album.media_type === "image") pills.push("Photos only");
-    else if (album.media_type === "video") pills.push("Videos only");
-    else pills.push("Photos & videos");
+    if (album.media_type === "image") pills.push({ text: "Photos only" });
+    else if (album.media_type === "video") pills.push({ text: "Videos only" });
+    else pills.push({ text: "Photos & videos" });
 
     if (!album.include_archived && !album.include_hidden) {
-      pills.push("Skip archived & hidden");
+      pills.push({ text: "Skip archived & hidden" });
     } else {
-      if (!album.include_archived) pills.push("Skip archived");
-      if (!album.include_hidden) pills.push("Skip hidden");
+      if (!album.include_archived) pills.push({ text: "Skip archived" });
+      if (!album.include_hidden) pills.push({ text: "Skip hidden" });
     }
 
-    if (album.max_age_years == null) pills.push("All time");
-    else pills.push(`Last ${album.max_age_years}y`);
+    if (album.max_age_years == null) pills.push({ text: "All time" });
+    else pills.push({ text: `Last ${album.max_age_years}y` });
 
-    return pills.map((p) => `<span class="pill">${escapeHtml(p)}</span>`).join("");
+    if (album.curation_enabled) {
+      pills.push({ text: "✦ Curated", curated: true });
+      if (album.favorites_only) pills.push({ text: "Favorites only", curated: true });
+      if (album.orientation && album.orientation !== "any") {
+        pills.push({
+          text: album.orientation === "landscape" ? "Landscape" : "Portrait",
+          curated: true,
+        });
+      }
+      if (album.min_width || album.min_height) {
+        pills.push({
+          text: `≥${album.min_width || 0}×${album.min_height || 0}`,
+          curated: true,
+        });
+      }
+      if (album.dedup_enabled) {
+        pills.push({
+          text: `Dedup ≤${album.similarity_threshold ?? 12} (${album.burst_window_minutes ?? 15}m)`,
+          curated: true,
+        });
+      }
+      if (album.max_per_day != null) {
+        pills.push({ text: `≤${album.max_per_day}/day`, curated: true });
+      }
+      if (album.min_quality_score != null) {
+        pills.push({ text: `Q≥${album.min_quality_score}`, curated: true });
+      }
+    }
+
+    return pills
+      .map(
+        (p) =>
+          `<span class="pill ${p.curated ? "pill-curated" : ""}">${escapeHtml(p.text)}</span>`
+      )
+      .join("");
   }
 
-  function renderPreviewBannerHtml(res, isLive = false) {
+  function renderThumbCardHtml(asset, extraClass = "") {
+    const titleParts = [];
+    if (asset.date) titleParts.push(formatDateDay(asset.date));
+    if (asset.quality_score != null) titleParts.push(`Quality ${asset.quality_score}`);
+    if (asset.distance != null) titleParts.push(`Distance ${asset.distance}`);
+    if (asset.is_favorite) titleParts.push("Favorite");
+    const badgeParts = [];
+    if (asset.quality_score != null) badgeParts.push(`Q${Math.round(asset.quality_score)}`);
+    if (asset.distance != null) badgeParts.push(`d=${asset.distance}`);
+    const badgeHtml = badgeParts.length
+      ? `<span class="thumb-badge">${escapeHtml(badgeParts.join(" · "))}</span>`
+      : "";
+    const favHtml = asset.is_favorite ? `<span class="thumb-fav" title="Favorite">★</span>` : "";
+    return `
+      <div class="thumb-card ${extraClass}" title="${escapeHtml(titleParts.join(" · "))}">
+        <img class="sample-thumb" src="${escapeHtml(asset.thumbnailUrl)}" alt="" loading="lazy" />
+        ${favHtml}
+        ${badgeHtml}
+      </div>
+    `;
+  }
+
+  function renderFunnelHtml(res) {
+    if (!res.curation_enabled) return "";
+    const matched = Number(res.matched_count || 0);
+    const dropMeta = Number(res.filtered_metadata_count || 0);
+    const dropQual = Number(res.filtered_quality_count || 0);
+    const dropSim = Number(res.collapsed_similar_count || 0);
+    const dropDay = Number(res.capped_daily_count || 0);
+    const afterMeta = Math.max(0, matched - dropMeta);
+    const afterDedup = Math.max(0, afterMeta - dropQual - dropSim);
+    const selected = Number(res.selected_count ?? Math.max(0, afterDedup - dropDay));
+
+    const drops = [];
+    if (dropMeta > 0) drops.push(`${formatNumber(dropMeta)} metadata/screenshots/orientation`);
+    if (dropQual > 0) drops.push(`${formatNumber(dropQual)} low quality`);
+    if (dropSim > 0) drops.push(`${formatNumber(dropSim)} similar burst shots`);
+    if (dropDay > 0) drops.push(`${formatNumber(dropDay)} daily cap`);
+
+    const dropsLine = drops.length
+      ? `<div class="funnel-drops">Dropped: ${escapeHtml(drops.join(" · "))}</div>`
+      : `<div class="funnel-drops">All matched photos passed curation rules.</div>`;
+
+    return `
+      <div class="funnel-box">
+        <div class="funnel-flow">
+          <span class="funnel-step"><strong>${formatNumber(matched)}</strong> matched</span>
+          <span class="funnel-arrow">→</span>
+          <span class="funnel-step"><strong>${formatNumber(afterMeta)}</strong> after filters</span>
+          <span class="funnel-arrow">→</span>
+          <span class="funnel-step"><strong>${formatNumber(afterDedup)}</strong> distinct moments</span>
+          <span class="funnel-arrow">→</span>
+          <span class="funnel-step funnel-final"><strong>${formatNumber(selected)}</strong> curated</span>
+        </div>
+        ${dropsLine}
+      </div>
+    `;
+  }
+
+  function renderSampleClustersHtml(res) {
+    if (!Array.isArray(res.sample_clusters) || res.sample_clusters.length === 0) {
+      return "";
+    }
+    const rows = res.sample_clusters
+      .map((cl) => {
+        const keptHtml = (cl.kept || [])
+          .map((a) => renderThumbCardHtml(a, "cluster-thumb is-kept"))
+          .join("");
+        const skippedHtml = (cl.skipped || [])
+          .map((a) => renderThumbCardHtml(a, "cluster-thumb is-skipped"))
+          .join("");
+        const extraSkipped = Math.max(
+          0,
+          Number(cl.cluster_size || 0) - (cl.kept?.length || 0) - (cl.skipped?.length || 0)
+        );
+        const moreBadge =
+          extraSkipped > 0 ? `<span class="muted small">+${extraSkipped} more</span>` : "";
+        return `
+          <div class="cluster-row">
+            <div class="cluster-group">
+              <span class="cluster-label">Kept:</span>
+              ${keptHtml}
+            </div>
+            <span class="funnel-arrow">←</span>
+            <div class="cluster-group">
+              <span class="cluster-label">Collapsed (${cl.cluster_size} in burst):</span>
+              ${skippedHtml}
+              ${moreBadge}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+    return `
+      <div class="clusters-section">
+        <div class="clusters-title">Sample Collapsed Bursts (kept winner vs skipped similar shots)</div>
+        ${rows}
+      </div>
+    `;
+  }
+
+  function renderPreviewBannerHtml(res, isLive = false, customTitle = null) {
     if (res.error) {
       return `<div class="card-banner banner-err"><strong>Error:</strong> ${escapeHtml(res.error)}</div>`;
     }
@@ -171,8 +378,8 @@
       : "Album ready";
 
     const addLabel = isLive
-      ? `<strong>${res.added_count}</strong> added`
-      : `<strong>${res.new_to_add_count}</strong> would be added`;
+      ? `<strong>${formatNumber(res.added_count)}</strong> added`
+      : `<strong>${formatNumber(res.new_to_add_count)}</strong> would be added`;
 
     let dateRange = "";
     if (res.oldest_new_date && res.newest_new_date) {
@@ -183,31 +390,30 @@
 
     let thumbsHtml = "";
     if (!isLive && Array.isArray(res.sample_new_assets) && res.sample_new_assets.length > 0) {
-      const imgs = res.sample_new_assets
-        .map(
-          (a) =>
-            `<img class="sample-thumb" src="${escapeHtml(a.thumbnailUrl)}" title="${escapeHtml(
-              formatDateDay(a.date)
-            )}" alt="" loading="lazy" />`
-        )
-        .join("");
-      thumbsHtml = `<div class="sample-thumbs">${imgs}</div>`;
+      const cards = res.sample_new_assets.map((a) => renderThumbCardHtml(a)).join("");
+      thumbsHtml = `<div class="sample-thumbs">${cards}</div>`;
     }
+
+    const funnelHtml = renderFunnelHtml(res);
+    const clustersHtml = !isLive ? renderSampleClustersHtml(res) : "";
+    const heading = customTitle || (isLive ? "Sync complete" : "Dry-run preview");
 
     return `
       <div class="card-banner banner-ok">
         <div>
-          <strong>${isLive ? "Sync complete" : "Dry-run preview"}</strong>
+          <strong>${escapeHtml(heading)}</strong>
           <span class="muted">(${escapeHtml(albumStatus)})</span>
         </div>
-        <div style="margin-top:4px;">
-          Matched <strong>${res.matched_count}</strong> ·
-          Already in album <strong>${res.already_in_album_count ?? res.skipped_existing_count}</strong> ·
-          Previously removed <strong>${res.skipped_ledger_count}</strong> ·
+        ${funnelHtml}
+        <div style="margin-top:6px;">
+          ${res.curation_enabled ? `Curated <strong>${formatNumber(res.selected_count)}</strong> · ` : `Matched <strong>${formatNumber(res.matched_count)}</strong> · `}
+          Already in album <strong>${formatNumber(res.already_in_album_count ?? res.skipped_existing_count)}</strong> ·
+          Previously removed <strong>${formatNumber(res.skipped_ledger_count)}</strong> ·
           ${addLabel}
         </div>
         ${dateRange}
         ${thumbsHtml}
+        ${clustersHtml}
       </div>
     `;
   }
@@ -289,6 +495,9 @@
               <button class="btn btn-ghost btn-sm action-history" data-key="${escapeHtml(
                 album.key
               )}" type="button">History</button>
+              <button class="btn btn-warn btn-sm action-rebuild" data-key="${escapeHtml(
+                album.key
+              )}" type="button" title="Replace album contents with current curated rules (never deletes library photos)">Rebuild…</button>
               <button class="btn btn-danger btn-sm action-delete" data-key="${escapeHtml(
                 album.key
               )}" type="button">Delete</button>
@@ -425,6 +634,56 @@
     $(id).classList.add("hidden");
   }
 
+  function parseOptionalIntInput(id) {
+    const raw = $(id).value.trim();
+    if (raw === "") return null;
+    return parseInt(raw, 10);
+  }
+
+  function parseOptionalFloatInput(id) {
+    const raw = $(id).value.trim();
+    if (raw === "") return null;
+    return Number(raw);
+  }
+
+  function syncCurationVisibility() {
+    const enabled = $("form-curation-enabled").checked;
+    $("curation-fields").classList.toggle("hidden", !enabled);
+    const dedupOn = $("form-dedup-enabled").checked;
+    $("dedup-subfields").style.opacity = dedupOn ? "1" : "0.5";
+    updateSimPresetHighlight();
+  }
+
+  function updateSimPresetHighlight() {
+    const curVal = Number($("form-similarity-threshold").value);
+    document.querySelectorAll(".sim-preset").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.sim) === curVal);
+    });
+  }
+
+  function applyCurationToForm(cfg) {
+    $("form-curation-enabled").checked = Boolean(cfg.curation_enabled);
+    $("form-favorites-only").checked = Boolean(cfg.favorites_only);
+    $("form-prioritize-favorites").checked =
+      cfg.prioritize_favorites === undefined ? true : Boolean(cfg.prioritize_favorites);
+    $("form-skip-screenshots").checked =
+      cfg.skip_screenshots === undefined ? true : Boolean(cfg.skip_screenshots);
+    $("form-prefer-multiple-people").checked =
+      cfg.prefer_multiple_people === undefined ? true : Boolean(cfg.prefer_multiple_people);
+    $("form-orientation").value = cfg.orientation || "any";
+    $("form-min-width").value = cfg.min_width == null ? "" : String(cfg.min_width);
+    $("form-min-height").value = cfg.min_height == null ? "" : String(cfg.min_height);
+    $("form-dedup-enabled").checked =
+      cfg.dedup_enabled === undefined ? true : Boolean(cfg.dedup_enabled);
+    $("form-burst-window").value = String(cfg.burst_window_minutes ?? 15);
+    $("form-similarity-threshold").value = String(cfg.similarity_threshold ?? 12);
+    $("form-max-per-cluster").value = String(cfg.max_per_cluster ?? 1);
+    $("form-max-per-day").value = cfg.max_per_day == null ? "" : String(cfg.max_per_day);
+    $("form-min-quality").value =
+      cfg.min_quality_score == null ? "" : String(cfg.min_quality_score);
+    syncCurationVisibility();
+  }
+
   function collectAlbumFormPayload() {
     const rawAge = $("form-max-age").value.trim();
     const albumId = $("form-album-id").value.trim();
@@ -440,6 +699,20 @@
       create_if_missing: $("form-create-missing").checked,
       enabled: $("form-enabled").checked,
       max_age_years: rawAge === "" ? null : Number(rawAge),
+      curation_enabled: $("form-curation-enabled").checked,
+      favorites_only: $("form-favorites-only").checked,
+      prioritize_favorites: $("form-prioritize-favorites").checked,
+      skip_screenshots: $("form-skip-screenshots").checked,
+      orientation: $("form-orientation").value,
+      min_width: parseOptionalIntInput("form-min-width"),
+      min_height: parseOptionalIntInput("form-min-height"),
+      prefer_multiple_people: $("form-prefer-multiple-people").checked,
+      dedup_enabled: $("form-dedup-enabled").checked,
+      burst_window_minutes: parseOptionalIntInput("form-burst-window") ?? 15,
+      similarity_threshold: parseOptionalIntInput("form-similarity-threshold") ?? 12,
+      max_per_cluster: parseOptionalIntInput("form-max-per-cluster") ?? 1,
+      max_per_day: parseOptionalIntInput("form-max-per-day"),
+      min_quality_score: parseOptionalFloatInput("form-min-quality"),
     };
     if (key) payload.key = key;
     return payload;
@@ -464,6 +737,7 @@
       $("form-create-missing").checked = Boolean(album.create_if_missing);
       $("form-enabled").checked = Boolean(album.enabled);
       state.selectedPeople = [...(album.people || [])];
+      applyCurationToForm(album);
     } else {
       $("modal-title").textContent = "New Smart Album";
       $("form-key").value = "";
@@ -477,6 +751,22 @@
       $("form-create-missing").checked = true;
       $("form-enabled").checked = true;
       state.selectedPeople = [];
+      applyCurationToForm({
+        curation_enabled: false,
+        favorites_only: false,
+        prioritize_favorites: true,
+        skip_screenshots: true,
+        orientation: "any",
+        min_width: null,
+        min_height: null,
+        prefer_multiple_people: true,
+        dedup_enabled: true,
+        burst_window_minutes: 15,
+        similarity_threshold: 12,
+        max_per_cluster: 1,
+        max_per_day: null,
+        min_quality_score: null,
+      });
     }
 
     updateAlbumIdHint();
@@ -516,14 +806,25 @@
 
   function updateDangerZone(albumKey) {
     const dz = $("danger-zone");
+    const rz = $("rebuild-zone");
     const album = state.albums.find((a) => a.key === albumKey);
     if (album) {
       $("danger-album-name").textContent = album.name;
       dz.dataset.key = album.key;
       dz.classList.remove("hidden");
+      $("rebuild-zone-name").textContent = album.name;
+      rz.dataset.key = album.key;
+      rz.classList.remove("hidden");
     } else {
       dz.classList.add("hidden");
+      rz.classList.add("hidden");
     }
+  }
+
+  function openRebuildModal(album) {
+    state.rebuildTarget = album;
+    $("rebuild-album-name").textContent = album.name;
+    openModal("rebuild-modal");
   }
 
   async function loadRuns(albumKey = "") {
@@ -603,15 +904,28 @@
       return;
     }
 
+    const simPresetBtn = ev.target.closest(".sim-preset");
+    if (simPresetBtn) {
+      $("form-similarity-threshold").value = simPresetBtn.dataset.sim;
+      updateSimPresetHighlight();
+      return;
+    }
+
     const dryBtn = ev.target.closest(".action-dry-run");
     if (dryBtn) {
       const key = dryBtn.dataset.key;
       setButtonLoading(dryBtn, true, "Previewing…");
       try {
-        const data = await api(`/api/albums/${encodeURIComponent(key)}/dry-run`, {
+        const started = await api(`/api/albums/${encodeURIComponent(key)}/dry-run?async=1`, {
           method: "POST",
         });
-        state.cardBanners.set(key, renderPreviewBannerHtml(data.result, false));
+        state.cardBanners.set(key, renderJobProgressHtml(started.job, "Dry-run preview"));
+        renderAlbums();
+        const finalJob = await pollJob(started.job_id, (job) => {
+          state.cardBanners.set(key, renderJobProgressHtml(job, "Dry-run preview"));
+          renderAlbums();
+        });
+        state.cardBanners.set(key, renderPreviewBannerHtml(finalJob.result.result, false));
         renderAlbums();
       } catch (err) {
         state.cardBanners.set(
@@ -628,21 +942,39 @@
       const key = syncBtn.dataset.key;
       setButtonLoading(syncBtn, true, "Syncing…");
       try {
-        const data = await api(`/api/albums/${encodeURIComponent(key)}/sync`, {
+        const started = await api(`/api/albums/${encodeURIComponent(key)}/sync?async=1`, {
           method: "POST",
         });
-        state.cardBanners.set(key, renderPreviewBannerHtml(data.result, true));
+        state.cardBanners.set(key, renderJobProgressHtml(started.job, "Syncing album"));
+        renderAlbums();
+        const finalJob = await pollJob(started.job_id, (job) => {
+          state.cardBanners.set(key, renderJobProgressHtml(job, "Syncing album"));
+          renderAlbums();
+        });
+        const syncRes = finalJob.result.result;
+        state.cardBanners.set(key, renderPreviewBannerHtml(syncRes, true));
         toast(
-          data.result.error
-            ? `Sync finished with errors: ${data.result.error}`
-            : `Synced "${data.result.album_name}": +${data.result.added_count} added`,
-          data.result.error ? "err" : "ok"
+          syncRes.error
+            ? `Sync finished with errors: ${syncRes.error}`
+            : `Synced "${syncRes.album_name}": +${formatNumber(syncRes.added_count)} added`,
+          syncRes.error ? "err" : "ok"
         );
         await loadAlbums();
       } catch (err) {
         toast(`Sync failed: ${err.message}`, "err");
-        setButtonLoading(syncBtn, false, "Sync Now");
+        state.cardBanners.set(
+          key,
+          `<div class="card-banner banner-err">${escapeHtml(err.message)}</div>`
+        );
+        renderAlbums();
       }
+      return;
+    }
+
+    const rebuildBtn = ev.target.closest(".action-rebuild");
+    if (rebuildBtn) {
+      const album = state.albums.find((a) => a.key === rebuildBtn.dataset.key);
+      if (album) openRebuildModal(album);
       return;
     }
 
@@ -719,19 +1051,35 @@
     }
   });
 
+  $("form-curation-enabled").addEventListener("change", syncCurationVisibility);
+  $("form-dedup-enabled").addEventListener("change", syncCurationVisibility);
+  $("form-similarity-threshold").addEventListener("input", updateSimPresetHighlight);
+
+  $("btn-screensaver-preset").addEventListener("click", () => {
+    const preset = state.status?.screensaver_preset || DEFAULT_SCREENSAVER_PRESET;
+    applyCurationToForm(preset);
+    toast("Applied Screensaver Preset (all fields remain editable)");
+  });
+
   $("btn-modal-preview").addEventListener("click", async () => {
     const btn = $("btn-modal-preview");
     const box = $("modal-preview-result");
     $("form-error").classList.add("hidden");
     setButtonLoading(btn, true, "Scanning…");
+    box.classList.remove("hidden");
     try {
       const payload = collectAlbumFormPayload();
-      const data = await api("/api/albums/preview", { method: "POST", body: payload });
-      box.innerHTML = renderPreviewBannerHtml(data.preview, false);
-      box.classList.remove("hidden");
+      const started = await api("/api/albums/preview?async=1", {
+        method: "POST",
+        body: payload,
+      });
+      box.innerHTML = renderJobProgressHtml(started.job, "Running preview");
+      const finalJob = await pollJob(started.job_id, (job) => {
+        box.innerHTML = renderJobProgressHtml(job, "Running preview");
+      });
+      box.innerHTML = renderPreviewBannerHtml(finalJob.result.preview, false);
     } catch (err) {
       box.innerHTML = `<div class="error-banner">${escapeHtml(err.message)}</div>`;
-      box.classList.remove("hidden");
     } finally {
       setButtonLoading(btn, false, "Preview Matches (Dry Run)");
     }
@@ -790,9 +1138,17 @@
 
   $("btn-sync-all").addEventListener("click", async () => {
     const btn = $("btn-sync-all");
+    const globalBanner = $("global-job-banner");
     setButtonLoading(btn, true, "Syncing all…");
     try {
-      const data = await api("/api/sync-all", { method: "POST" });
+      const started = await api("/api/sync-all?async=1", { method: "POST" });
+      globalBanner.innerHTML = renderJobProgressHtml(started.job, "Syncing all enabled albums");
+      globalBanner.classList.remove("hidden");
+      const finalJob = await pollJob(started.job_id, (job) => {
+        globalBanner.innerHTML = renderJobProgressHtml(job, "Syncing all enabled albums");
+      });
+      globalBanner.classList.add("hidden");
+      const data = finalJob.result;
       for (const r of data.results || []) {
         state.cardBanners.set(r.album_key, renderPreviewBannerHtml(r, true));
       }
@@ -803,9 +1159,59 @@
       await loadAlbums();
       await loadStatus();
     } catch (err) {
+      globalBanner.classList.add("hidden");
       toast(`Sync all failed: ${err.message}`, "err");
     } finally {
       setButtonLoading(btn, false, "Sync All Enabled");
+    }
+  });
+
+  $("btn-open-rebuild").addEventListener("click", () => {
+    const key = $("rebuild-zone").dataset.key;
+    const album = state.albums.find((a) => a.key === key);
+    if (album) {
+      closeModal("history-modal");
+      openRebuildModal(album);
+    }
+  });
+
+  $("btn-confirm-rebuild").addEventListener("click", async () => {
+    const album = state.rebuildTarget;
+    if (!album) return;
+    const key = album.key;
+    state.rebuildTarget = null;
+    closeModal("rebuild-modal");
+
+    try {
+      const started = await api(`/api/albums/${encodeURIComponent(key)}/rebuild`, {
+        method: "POST",
+        body: { confirm: true },
+      });
+      state.cardBanners.set(key, renderJobProgressHtml(started.job, "Rebuilding album"));
+      renderAlbums();
+      const finalJob = await pollJob(started.job_id, (job) => {
+        state.cardBanners.set(key, renderJobProgressHtml(job, "Rebuilding album"));
+        renderAlbums();
+      });
+      const payload = finalJob.result;
+      const syncRes = payload.result;
+      const heading = `Rebuild complete — removed ${formatNumber(
+        payload.removed_from_album_count
+      )} old entries`;
+      state.cardBanners.set(key, renderPreviewBannerHtml(syncRes, true, heading));
+      toast(
+        `Rebuilt "${album.name}": removed ${formatNumber(
+          payload.removed_from_album_count
+        )}, added ${formatNumber(syncRes.added_count)} curated photo(s)`
+      );
+      await loadAlbums();
+    } catch (err) {
+      toast(`Rebuild failed: ${err.message}`, "err");
+      state.cardBanners.set(
+        key,
+        `<div class="card-banner banner-err">Rebuild failed: ${escapeHtml(err.message)}</div>`
+      );
+      renderAlbums();
     }
   });
 

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from .config import AlbumConfig, AppConfig
+from .curation import ProgressCallback, curate_assets
 from .immich import ImmichClient
 from .ledger import Ledger, utc_now_iso
 
@@ -36,7 +37,13 @@ class AlbumSyncResult:
     would_create: bool = False
     created_album: bool = False
     dry_run: bool = False
+    curation_enabled: bool = False
     matched_count: int = 0
+    filtered_metadata_count: int = 0
+    filtered_quality_count: int = 0
+    collapsed_similar_count: int = 0
+    capped_daily_count: int = 0
+    selected_count: int = 0
     seeded_existing_count: int = 0
     skipped_existing_count: int = 0
     skipped_ledger_count: int = 0
@@ -48,7 +55,8 @@ class AlbumSyncResult:
     status: str = "ok"
     error: str | None = None
     failed_assets: list[tuple[str, str]] = field(default_factory=list)
-    sample_new_assets: list[dict[str, str | None]] = field(default_factory=list)
+    sample_new_assets: list[dict[str, Any]] = field(default_factory=list)
+    sample_clusters: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -63,7 +71,13 @@ class AlbumSyncResult:
             "would_create": self.would_create,
             "created_album": self.created_album,
             "dry_run": self.dry_run,
+            "curation_enabled": self.curation_enabled,
             "matched_count": self.matched_count,
+            "filtered_metadata_count": self.filtered_metadata_count,
+            "filtered_quality_count": self.filtered_quality_count,
+            "collapsed_similar_count": self.collapsed_similar_count,
+            "capped_daily_count": self.capped_daily_count,
+            "selected_count": self.selected_count,
             "seeded_existing_count": self.seeded_existing_count,
             "already_in_album_count": self.skipped_existing_count,
             "skipped_existing_count": self.skipped_existing_count,
@@ -77,8 +91,33 @@ class AlbumSyncResult:
             "oldest_addition_at": self.oldest_addition_at,
             "newest_addition_at": self.newest_addition_at,
             "sample_new_assets": list(self.sample_new_assets),
+            "sample_clusters": list(self.sample_clusters),
             "status": self.status,
             "error": self.error,
+        }
+
+
+@dataclass
+class RebuildAlbumResult:
+    album_key: str
+    album_name: str
+    album_id: str | None
+    removed_from_album_count: int
+    cleared_ledger_count: int
+    sync_result: AlbumSyncResult
+
+    @property
+    def ok(self) -> bool:
+        return self.sync_result.ok
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "album_key": self.album_key,
+            "album_name": self.album_name,
+            "album_id": self.album_id or self.sync_result.album_id,
+            "removed_from_album_count": self.removed_from_album_count,
+            "cleared_ledger_count": self.cleared_ledger_count,
+            "result": self.sync_result.to_dict(),
         }
 
 
@@ -248,14 +287,17 @@ def asset_matches_criteria(
     return True
 
 
-def search_matching_assets(
+def search_matching_assets_with_people(
     client: ImmichClient,
     album_cfg: AlbumConfig,
     person_ids: Sequence[str],
     cutoff: datetime | None,
-) -> dict[str, dict[str, Any]]:
-    """Query Immich metadata search and return deduplicated matching assets by ID."""
-    base_payload: dict[str, Any] = {}
+) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]]]:
+    """Query Immich metadata search and return matching assets and matched person sets."""
+    base_payload: dict[str, Any] = {
+        "withExif": True,
+        "withPeople": True,
+    }
     if album_cfg.media_type == "image":
         base_payload["type"] = "IMAGE"
     elif album_cfg.media_type == "video":
@@ -282,6 +324,7 @@ def search_matching_assets(
         person_queries = [[pid] for pid in person_ids]
 
     matched: dict[str, dict[str, Any]] = {}
+    matched_people: dict[str, set[str]] = {}
     for pids in person_queries:
         for vis in visibility_queries:
             payload = dict(base_payload)
@@ -292,8 +335,21 @@ def search_matching_assets(
             items = client.search_metadata(payload)
             for asset in items:
                 if asset_matches_criteria(asset, album_cfg, cutoff):
-                    matched[str(asset["id"])] = asset
+                    aid = str(asset["id"])
+                    matched[aid] = asset
+                    matched_people.setdefault(aid, set()).update(pids)
 
+    return matched, matched_people
+
+
+def search_matching_assets(
+    client: ImmichClient,
+    album_cfg: AlbumConfig,
+    person_ids: Sequence[str],
+    cutoff: datetime | None,
+) -> dict[str, dict[str, Any]]:
+    """Query Immich metadata search and return deduplicated matching assets by ID."""
+    matched, _ = search_matching_assets_with_people(client, album_cfg, person_ids, cutoff)
     return matched
 
 
@@ -346,6 +402,7 @@ def sync_album(
     all_people: list[dict[str, Any]] | None = None,
     all_albums: list[dict[str, Any]] | None = None,
     batch_size: int = 500,
+    progress_cb: ProgressCallback | None = None,
 ) -> AlbumSyncResult:
     """Synchronize a single smart album according to its configuration."""
     started_at = utc_now_iso()
@@ -354,9 +411,13 @@ def sync_album(
         album_key=album_cfg.key,
         album_name=album_cfg.name,
         dry_run=dry_run,
+        curation_enabled=album_cfg.curation.curation_enabled,
     )
 
     try:
+        if progress_cb is not None:
+            progress_cb("searching", 0, 0, 0, f"Resolving people and searching Immich for {album_cfg.name}...")
+
         resolved_people = resolve_people(client, album_cfg.people, all_people=all_people)
         person_ids = [p.id for p in resolved_people]
 
@@ -405,13 +466,36 @@ def sync_album(
         if album_cfg.max_age_years is not None:
             cutoff = subtract_years_utc(run_now, album_cfg.max_age_years)
 
-        matched_by_id = search_matching_assets(client, album_cfg, person_ids, cutoff)
-        matched_ids = set(matched_by_id.keys())
-        result.matched_count = len(matched_ids)
+        matched_by_id, matched_people_by_asset = search_matching_assets_with_people(
+            client, album_cfg, person_ids, cutoff
+        )
+        result.matched_count = len(matched_by_id)
 
-        already_in_album = matched_ids & existing_asset_ids
-        previously_removed = (matched_ids - existing_asset_ids) & ledger_before
-        new_ids = matched_ids - existing_asset_ids - ledger_before
+        # Apply optional local curation (metadata filters, quality scoring, burst dedup, daily cap).
+        decided_ids = existing_asset_ids | ledger_before
+        curation_outcome = curate_assets(
+            matched_by_id,
+            album_cfg.curation,
+            client,
+            ledger,
+            target_person_ids=set(person_ids),
+            matched_people_by_asset=matched_people_by_asset,
+            decided_ids=decided_ids,
+            progress_cb=progress_cb,
+        )
+        selected_by_id = curation_outcome.selected_assets
+        selected_ids = set(selected_by_id.keys())
+
+        result.filtered_metadata_count = curation_outcome.filtered_metadata_count
+        result.filtered_quality_count = curation_outcome.filtered_quality_count
+        result.collapsed_similar_count = curation_outcome.collapsed_similar_count
+        result.capped_daily_count = curation_outcome.capped_daily_count
+        result.selected_count = len(selected_ids)
+        result.sample_clusters = list(curation_outcome.sample_clusters)
+
+        already_in_album = selected_ids & existing_asset_ids
+        previously_removed = (selected_ids - existing_asset_ids) & ledger_before
+        new_ids = selected_ids - existing_asset_ids - ledger_before
 
         result.skipped_existing_count = len(already_in_album)
         result.skipped_ledger_count = len(previously_removed)
@@ -419,16 +503,16 @@ def sync_album(
 
         # Deterministic ordering (oldest to newest, then ID) for predictable batching.
         def _sort_key(aid: str) -> tuple[datetime, str]:
-            dt = parse_asset_datetime(matched_by_id[aid])
+            dt = parse_asset_datetime(selected_by_id[aid])
             return (dt or datetime.min.replace(tzinfo=timezone.utc), aid)
 
         ordered_new_ids = sorted(new_ids, key=_sort_key)
-        ordered_new_assets = [matched_by_id[aid] for aid in ordered_new_ids]
+        ordered_new_assets = [selected_by_id[aid] for aid in ordered_new_ids]
         result.oldest_addition_at, result.newest_addition_at = _date_bounds(
             ordered_new_assets
         )
-        # Keep up to 12 most recent new assets for UI dry-run visual previews.
-        sample_slice = list(reversed(ordered_new_assets[-12:]))
+        # Keep up to 16 most recent new assets for UI dry-run visual previews.
+        sample_slice = list(reversed(ordered_new_assets[-16:]))
         result.sample_new_assets = [
             {
                 "id": str(asset["id"]),
@@ -439,18 +523,48 @@ def sync_album(
                 ),
                 "type": str(asset.get("type") or "IMAGE"),
                 "thumbnailUrl": f"/api/immich/assets/{asset['id']}/thumbnail",
+                "quality_score": (
+                    round(curation_outcome.metrics_by_id[str(asset["id"])].quality_score, 1)
+                    if str(asset["id"]) in curation_outcome.metrics_by_id
+                    else None
+                ),
+                "is_favorite": bool(asset.get("isFavorite")),
             }
             for asset in sample_slice
         ]
 
         if dry_run:
+            if progress_cb is not None:
+                progress_cb("done", result.selected_count, result.matched_count, len(curation_outcome.metrics_by_id), "Preview ready.")
             _log_dry_run_summary(result)
             return result
 
         if ordered_new_ids:
             assert result.album_id is not None
+
+            def _on_add_progress(done: int, total: int) -> None:
+                if progress_cb is not None:
+                    progress_cb(
+                        "adding",
+                        done,
+                        total,
+                        len(curation_outcome.metrics_by_id),
+                        f"Adding curated photos to album: {done:,} / {total:,}",
+                    )
+
+            if progress_cb is not None:
+                progress_cb(
+                    "adding",
+                    0,
+                    len(ordered_new_ids),
+                    len(curation_outcome.metrics_by_id),
+                    f"Adding {len(ordered_new_ids):,} curated photo(s) to {album_cfg.name}...",
+                )
             responses = client.add_assets_to_album(
-                result.album_id, ordered_new_ids, batch_size=batch_size
+                result.album_id,
+                ordered_new_ids,
+                batch_size=batch_size,
+                progress_cb=_on_add_progress,
             )
             response_by_id = {
                 str(item["id"]): item
@@ -535,6 +649,118 @@ def sync_album(
             except Exception:
                 logger.exception("Failed to persist error sync_run for %s", album_cfg.key)
         return result
+
+
+def rebuild_album(
+    album_cfg: AlbumConfig,
+    client: ImmichClient,
+    ledger: Ledger,
+    *,
+    now: datetime | None = None,
+    batch_size: int = 500,
+    progress_cb: ProgressCallback | None = None,
+) -> RebuildAlbumResult:
+    """Safely clear an Immich album's entries (never deleting library photos), reset its ledger, and re-sync."""
+    if progress_cb is not None:
+        progress_cb(
+            "removing",
+            0,
+            0,
+            0,
+            f"Looking up existing Immich album for {album_cfg.name}...",
+        )
+
+    all_albums = client.list_albums()
+    target_album = _find_target_album(client, album_cfg, all_albums)
+
+    removed_count = 0
+    album_id: str | None = None
+    if target_album is not None:
+        album_id = str(target_album["id"])
+        existing_ids = sorted(
+            client.get_album_asset_ids(album_id, album_info=target_album)
+        )
+        total_existing = len(existing_ids)
+        if existing_ids:
+            if progress_cb is not None:
+                progress_cb(
+                    "removing",
+                    0,
+                    total_existing,
+                    0,
+                    f"Removing {total_existing:,} existing entries from album (library untouched)...",
+                )
+
+            def _on_remove(done: int, total: int) -> None:
+                if progress_cb is not None:
+                    progress_cb(
+                        "removing",
+                        done,
+                        total,
+                        0,
+                        f"Removing old album entries: {done:,} / {total:,}",
+                    )
+
+            responses = client.remove_assets_from_album(
+                album_id,
+                existing_ids,
+                batch_size=batch_size,
+                progress_cb=_on_remove,
+            )
+            failed_removals: list[str] = []
+            for item in responses:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("success") is True or item.get("error") == "not_found":
+                    removed_count += 1
+                else:
+                    failed_removals.append(
+                        f"{item.get('id')}:{item.get('error') or 'unknown'}"
+                    )
+            if failed_removals:
+                sample = ", ".join(failed_removals[:5])
+                raise SyncError(
+                    f"Failed to remove {len(failed_removals)} asset(s) from album "
+                    f"{album_cfg.name!r} ({sample}); aborting rebuild."
+                )
+
+    cleared_ledger = ledger.reset_album_ledger(album_cfg.key)
+    logger.info(
+        "Rebuild %r (%s): removed %d album entries, cleared %d ledger rows; running fresh sync.",
+        album_cfg.name,
+        album_cfg.key,
+        removed_count,
+        cleared_ledger,
+    )
+
+    # Refresh album list so sync_album sees the emptied album accurately.
+    refreshed_albums = client.list_albums()
+    sync_res = sync_album(
+        album_cfg,
+        client,
+        ledger,
+        dry_run=False,
+        now=now,
+        all_albums=refreshed_albums,
+        batch_size=batch_size,
+        progress_cb=progress_cb,
+    )
+    if progress_cb is not None and sync_res.ok:
+        progress_cb(
+            "done",
+            sync_res.added_count,
+            sync_res.added_count,
+            0,
+            f"Rebuild complete: added {sync_res.added_count:,} curated photo(s).",
+        )
+    return RebuildAlbumResult(
+        album_key=album_cfg.key,
+        album_name=album_cfg.name,
+        album_id=album_id or sync_res.album_id,
+        removed_from_album_count=removed_count,
+        cleared_ledger_count=cleared_ledger,
+        sync_result=sync_res,
+    )
 
 
 def sync_all_albums(

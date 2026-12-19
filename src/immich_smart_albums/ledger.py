@@ -5,13 +5,22 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import quote
 
-from .config import AlbumConfig, MatchMode, MediaType, ScheduleConfig, slugify
+from .config import (
+    CURATION_FIELD_NAMES,
+    AlbumConfig,
+    CurationConfig,
+    MatchMode,
+    MediaType,
+    ScheduleConfig,
+    slugify,
+    validate_curation_fields,
+)
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
@@ -56,8 +65,33 @@ CREATE TABLE IF NOT EXISTS smart_albums (
     include_archived INTEGER NOT NULL DEFAULT 0,
     include_hidden INTEGER NOT NULL DEFAULT 0,
     max_age_years REAL DEFAULT 10.0,
+    curation_enabled INTEGER NOT NULL DEFAULT 0,
+    favorites_only INTEGER NOT NULL DEFAULT 0,
+    prioritize_favorites INTEGER NOT NULL DEFAULT 1,
+    skip_screenshots INTEGER NOT NULL DEFAULT 1,
+    orientation TEXT NOT NULL DEFAULT 'any',
+    min_width INTEGER DEFAULT NULL,
+    min_height INTEGER DEFAULT NULL,
+    prefer_multiple_people INTEGER NOT NULL DEFAULT 1,
+    dedup_enabled INTEGER NOT NULL DEFAULT 1,
+    burst_window_minutes INTEGER NOT NULL DEFAULT 15,
+    similarity_threshold INTEGER NOT NULL DEFAULT 12,
+    max_per_cluster INTEGER NOT NULL DEFAULT 1,
+    max_per_day INTEGER DEFAULT NULL,
+    min_quality_score REAL DEFAULT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS asset_metrics (
+    asset_id TEXT PRIMARY KEY,
+    dhash TEXT NOT NULL,
+    phash TEXT NOT NULL,
+    sharpness REAL NOT NULL,
+    brightness REAL NOT NULL,
+    contrast REAL NOT NULL,
+    quality_score REAL NOT NULL,
+    computed_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -66,6 +100,23 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at TEXT NOT NULL
 );
 """
+
+_SMART_ALBUMS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("curation_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("favorites_only", "INTEGER NOT NULL DEFAULT 0"),
+    ("prioritize_favorites", "INTEGER NOT NULL DEFAULT 1"),
+    ("skip_screenshots", "INTEGER NOT NULL DEFAULT 1"),
+    ("orientation", "TEXT NOT NULL DEFAULT 'any'"),
+    ("min_width", "INTEGER DEFAULT NULL"),
+    ("min_height", "INTEGER DEFAULT NULL"),
+    ("prefer_multiple_people", "INTEGER NOT NULL DEFAULT 1"),
+    ("dedup_enabled", "INTEGER NOT NULL DEFAULT 1"),
+    ("burst_window_minutes", "INTEGER NOT NULL DEFAULT 15"),
+    ("similarity_threshold", "INTEGER NOT NULL DEFAULT 12"),
+    ("max_per_cluster", "INTEGER NOT NULL DEFAULT 1"),
+    ("max_per_day", "INTEGER DEFAULT NULL"),
+    ("min_quality_score", "REAL DEFAULT NULL"),
+)
 
 
 def utc_now_iso() -> str:
@@ -87,6 +138,7 @@ class SmartAlbumRecord:
     max_age_years: float | None
     created_at: str
     updated_at: str
+    curation: CurationConfig = field(default_factory=CurationConfig)
 
     def to_album_config(self) -> AlbumConfig:
         return AlbumConfig(
@@ -100,10 +152,11 @@ class SmartAlbumRecord:
             include_archived=self.include_archived,
             include_hidden=self.include_hidden,
             max_age_years=self.max_age_years,
+            curation=self.curation,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "key": self.key,
             "name": self.name,
             "album_id": self.album_id,
@@ -118,6 +171,8 @@ class SmartAlbumRecord:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        data.update(self.curation.to_dict())
+        return data
 
 
 @dataclass(frozen=True)
@@ -142,9 +197,39 @@ class AppSettings:
 
 
 def _row_to_smart_album(row: sqlite3.Row) -> SmartAlbumRecord:
+    cols = set(row.keys())
     raw_people = json.loads(str(row["people_json"]))
     people = tuple(str(p) for p in raw_people)
     raw_max_age = row["max_age_years"]
+
+    def _col(name: str, default: Any) -> Any:
+        return row[name] if name in cols else default
+
+    raw_min_w = _col("min_width", None)
+    raw_min_h = _col("min_height", None)
+    raw_max_day = _col("max_per_day", None)
+    raw_min_q = _col("min_quality_score", None)
+    curation = CurationConfig(
+        curation_enabled=bool(_col("curation_enabled", 0)),
+        favorites_only=bool(_col("favorites_only", 0)),
+        prioritize_favorites=bool(_col("prioritize_favorites", 1)),
+        skip_screenshots=bool(_col("skip_screenshots", 1)),
+        orientation=str(_col("orientation", "any") or "any"),  # type: ignore[arg-type]
+        min_width=int(raw_min_w) if raw_min_w is not None else None,
+        min_height=int(raw_min_h) if raw_min_h is not None else None,
+        prefer_multiple_people=bool(_col("prefer_multiple_people", 1)),
+        dedup_enabled=bool(_col("dedup_enabled", 1)),
+        burst_window_minutes=int(_col("burst_window_minutes", 15) or 15),
+        similarity_threshold=int(
+            12
+            if _col("similarity_threshold", None) is None
+            else _col("similarity_threshold", 12)
+        ),
+        max_per_cluster=int(_col("max_per_cluster", 1) or 1),
+        max_per_day=int(raw_max_day) if raw_max_day is not None else None,
+        min_quality_score=float(raw_min_q) if raw_min_q is not None else None,
+    )
+
     return SmartAlbumRecord(
         key=str(row["key"]),
         name=str(row["name"]),
@@ -159,6 +244,7 @@ def _row_to_smart_album(row: sqlite3.Row) -> SmartAlbumRecord:
         max_age_years=float(raw_max_age) if raw_max_age is not None else None,
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
+        curation=curation,
     )
 
 
@@ -174,6 +260,8 @@ def validate_album_fields(
     include_archived: Any = False,
     include_hidden: Any = False,
     max_age_years: Any = 10.0,
+    curation: Mapping[str, Any] | CurationConfig | None = None,
+    **extra_curation: Any,
 ) -> dict[str, Any]:
     """Validate and normalize smart-album rule fields from API or UI input."""
     if not isinstance(name, str) or not name.strip():
@@ -228,6 +316,24 @@ def validate_album_fields(
             raise ValueError("max_age_years must be greater than 0 or null.")
         clean_max_age = parsed
 
+    curation_map: dict[str, Any] = {}
+    if isinstance(curation, CurationConfig):
+        curation_map.update(curation.to_dict())
+    elif isinstance(curation, Mapping):
+        for k, v in curation.items():
+            if k == "enabled":
+                curation_map["curation_enabled"] = v
+            else:
+                curation_map[k] = v
+    elif curation is not None:
+        raise ValueError("curation must be an object.")
+
+    for k, v in extra_curation.items():
+        if k in CURATION_FIELD_NAMES:
+            curation_map[k] = v
+
+    clean_curation = validate_curation_fields(curation_map, context="curation")
+
     return {
         "name": clean_name,
         "album_id": clean_album_id,
@@ -239,6 +345,7 @@ def validate_album_fields(
         "include_archived": include_archived,
         "include_hidden": include_hidden,
         "max_age_years": clean_max_age,
+        "curation": clean_curation,
     }
 
 
@@ -277,6 +384,15 @@ class Ledger:
         self._conn.execute("PRAGMA busy_timeout=5000;")
         with self._conn:
             self._conn.executescript(SCHEMA_SQL)
+            existing_cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(smart_albums)").fetchall()
+            }
+            for col_name, col_def in _SMART_ALBUMS_MIGRATIONS:
+                if col_name not in existing_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE smart_albums ADD COLUMN {col_name} {col_def}"
+                    )
 
     def close(self) -> None:
         if self._conn is not None:
@@ -516,6 +632,8 @@ class Ledger:
         include_archived: bool = False,
         include_hidden: bool = False,
         max_age_years: float | None = 10.0,
+        curation: Mapping[str, Any] | CurationConfig | None = None,
+        **extra_curation: Any,
     ) -> SmartAlbumRecord:
         if self.read_only:
             raise RuntimeError("Cannot write to Ledger opened in read_only mode.")
@@ -532,7 +650,10 @@ class Ledger:
             include_archived=include_archived,
             include_hidden=include_hidden,
             max_age_years=max_age_years,
+            curation=curation,
+            **extra_curation,
         )
+        cur_cfg: CurationConfig = validated["curation"]
         album_key = self._allocate_unique_key(validated["name"], key)
         now_iso = utc_now_iso()
 
@@ -543,8 +664,17 @@ class Ledger:
                     key, name, album_id, enabled, create_if_missing,
                     people_json, match_mode, media_type,
                     include_archived, include_hidden, max_age_years,
+                    curation_enabled, favorites_only, prioritize_favorites,
+                    skip_screenshots, orientation, min_width, min_height,
+                    prefer_multiple_people, dedup_enabled, burst_window_minutes,
+                    similarity_threshold, max_per_cluster, max_per_day,
+                    min_quality_score,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?
+                )
                 """,
                 (
                     album_key,
@@ -558,6 +688,20 @@ class Ledger:
                     int(validated["include_archived"]),
                     int(validated["include_hidden"]),
                     validated["max_age_years"],
+                    int(cur_cfg.curation_enabled),
+                    int(cur_cfg.favorites_only),
+                    int(cur_cfg.prioritize_favorites),
+                    int(cur_cfg.skip_screenshots),
+                    cur_cfg.orientation,
+                    cur_cfg.min_width,
+                    cur_cfg.min_height,
+                    int(cur_cfg.prefer_multiple_people),
+                    int(cur_cfg.dedup_enabled),
+                    cur_cfg.burst_window_minutes,
+                    cur_cfg.similarity_threshold,
+                    cur_cfg.max_per_cluster,
+                    cur_cfg.max_per_day,
+                    cur_cfg.min_quality_score,
                     now_iso,
                     now_iso,
                 ),
@@ -580,6 +724,8 @@ class Ledger:
         include_archived: bool | None = None,
         include_hidden: bool | None = None,
         max_age_years: float | None = ...,  # type: ignore[assignment]
+        curation: Mapping[str, Any] | CurationConfig | None = None,
+        **extra_curation: Any,
     ) -> SmartAlbumRecord:
         if self.read_only:
             raise RuntimeError("Cannot write to Ledger opened in read_only mode.")
@@ -588,6 +734,21 @@ class Ledger:
         existing = self.get_smart_album(key)
         if existing is None:
             raise KeyError(f"Smart album {key!r} not found.")
+
+        merged_curation: dict[str, Any] = existing.curation.to_dict()
+        if isinstance(curation, CurationConfig):
+            merged_curation.update(curation.to_dict())
+        elif isinstance(curation, Mapping):
+            for ck, cv in curation.items():
+                if ck == "enabled":
+                    merged_curation["curation_enabled"] = cv
+                else:
+                    merged_curation[ck] = cv
+        elif curation is not None:
+            raise ValueError("curation must be an object.")
+        for ck, cv in extra_curation.items():
+            if ck in CURATION_FIELD_NAMES:
+                merged_curation[ck] = cv
 
         validated = validate_album_fields(
             name=existing.name if name is None else name,
@@ -614,7 +775,9 @@ class Ledger:
             max_age_years=(
                 existing.max_age_years if max_age_years is ... else max_age_years
             ),
+            curation=merged_curation,
         )
+        cur_cfg: CurationConfig = validated["curation"]
         now_iso = utc_now_iso()
 
         with self._conn:
@@ -631,6 +794,20 @@ class Ledger:
                     include_archived = ?,
                     include_hidden = ?,
                     max_age_years = ?,
+                    curation_enabled = ?,
+                    favorites_only = ?,
+                    prioritize_favorites = ?,
+                    skip_screenshots = ?,
+                    orientation = ?,
+                    min_width = ?,
+                    min_height = ?,
+                    prefer_multiple_people = ?,
+                    dedup_enabled = ?,
+                    burst_window_minutes = ?,
+                    similarity_threshold = ?,
+                    max_per_cluster = ?,
+                    max_per_day = ?,
+                    min_quality_score = ?,
                     updated_at = ?
                 WHERE key = ?
                 """,
@@ -645,6 +822,20 @@ class Ledger:
                     int(validated["include_archived"]),
                     int(validated["include_hidden"]),
                     validated["max_age_years"],
+                    int(cur_cfg.curation_enabled),
+                    int(cur_cfg.favorites_only),
+                    int(cur_cfg.prioritize_favorites),
+                    int(cur_cfg.skip_screenshots),
+                    cur_cfg.orientation,
+                    cur_cfg.min_width,
+                    cur_cfg.min_height,
+                    int(cur_cfg.prefer_multiple_people),
+                    int(cur_cfg.dedup_enabled),
+                    cur_cfg.burst_window_minutes,
+                    cur_cfg.similarity_threshold,
+                    cur_cfg.max_per_cluster,
+                    cur_cfg.max_per_day,
+                    cur_cfg.min_quality_score,
                     now_iso,
                     key,
                 ),
@@ -697,6 +888,7 @@ class Ledger:
                 include_archived=album.include_archived,
                 include_hidden=album.include_hidden,
                 max_age_years=album.max_age_years,
+                curation=album.curation,
             )
             imported += 1
 
@@ -792,6 +984,102 @@ class Ledger:
             schedule_time=new_time,
             run_on_startup=new_startup,
         )
+
+    # ------------------------------------------------------------------
+    # Asset visual metrics cache (asset_metrics)
+    # ------------------------------------------------------------------
+
+    def get_asset_metrics_bulk(
+        self, asset_ids: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch cached perceptual hash and quality metrics for the given asset IDs."""
+        if self._conn is None or not asset_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(asset_ids))
+        out: dict[str, dict[str, Any]] = {}
+        chunk_size = 500
+        try:
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"""
+                    SELECT asset_id, dhash, phash, sharpness, brightness,
+                           contrast, quality_score, computed_at
+                    FROM asset_metrics
+                    WHERE asset_id IN ({placeholders})
+                    """,
+                    chunk,
+                )
+                for row in cur.fetchall():
+                    out[str(row["asset_id"])] = {
+                        "asset_id": str(row["asset_id"]),
+                        "dhash": str(row["dhash"]),
+                        "phash": str(row["phash"]),
+                        "sharpness": float(row["sharpness"]),
+                        "brightness": float(row["brightness"]),
+                        "contrast": float(row["contrast"]),
+                        "quality_score": float(row["quality_score"]),
+                        "computed_at": str(row["computed_at"]),
+                    }
+        except sqlite3.OperationalError as exc:
+            if self.read_only and "no such table" in str(exc).lower():
+                return {}
+            raise
+        return out
+
+    def save_asset_metrics_bulk(
+        self, records: Sequence[Mapping[str, Any]]
+    ) -> int:
+        """Upsert computed asset metrics rows into SQLite."""
+        if self.read_only:
+            return 0
+        if not records:
+            return 0
+        assert self._conn is not None
+        rows = [
+            (
+                str(r["asset_id"]),
+                str(r["dhash"]),
+                str(r["phash"]),
+                float(r["sharpness"]),
+                float(r["brightness"]),
+                float(r["contrast"]),
+                float(r["quality_score"]),
+                str(r.get("computed_at") or utc_now_iso()),
+            )
+            for r in records
+        ]
+        with self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO asset_metrics (
+                    asset_id, dhash, phash, sharpness, brightness,
+                    contrast, quality_score, computed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(asset_id) DO UPDATE SET
+                    dhash = excluded.dhash,
+                    phash = excluded.phash,
+                    sharpness = excluded.sharpness,
+                    brightness = excluded.brightness,
+                    contrast = excluded.contrast,
+                    quality_score = excluded.quality_score,
+                    computed_at = excluded.computed_at
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_asset_metrics_count(self) -> int:
+        if self._conn is None:
+            return 0
+        try:
+            row = self._conn.execute("SELECT COUNT(*) FROM asset_metrics").fetchone()
+            return int(row[0]) if row else 0
+        except sqlite3.OperationalError as exc:
+            if self.read_only and "no such table" in str(exc).lower():
+                return 0
+            raise
 
     # ------------------------------------------------------------------
     # Health
